@@ -537,6 +537,13 @@ pub(crate) fn depth_and_unordered(this: This) -> bool {
     !this.is_null() && resource(this).desc.flags & 6 == 6
 }
 
+/// Whether `this` is a render target or depth-stencil target
+/// (`D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL`).
+#[cfg(windows)]
+pub(crate) fn drawn_into(this: This) -> bool {
+    !this.is_null() && is_resource(this) && resource(this).desc.flags & 0x3 != 0
+}
+
 /// The colour twin of a depth texture the title also writes as unordered
 /// access. The console allows both on one texture; the host gives a depth
 /// texture no unordered access, so shaders write a colour texture of the
@@ -6558,6 +6565,13 @@ pub(crate) fn breakdown() -> String {
         crate::alias_rt::allocated_bytes() >> 20,
         crate::pool::texture_room() >> 20
     )
+}
+
+/// The bytes the host allocates for `resource` (a host slot's kept resource,
+/// as `crate::descriptor` counts what it frees).
+#[cfg(windows)]
+pub(crate) fn host_bytes_of(resource: &windows::Win32::Graphics::Direct3D12::ID3D12Resource) -> u64 {
+    host_bytes(resource)
 }
 
 /// The bytes the host allocates for `texture`.

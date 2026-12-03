@@ -963,6 +963,8 @@ fn sweep_pass(reclaimed_request: bool) {
     #[cfg(feature = "diagnostics")]
     crate::book::check();
     crate::residency::refresh();
+    // Host slots keeping released resources alive (`DARNER_RELEASE_STALE_SLOTS=1`).
+    crate::descriptor::release_stale_slots();
     // (Every sweep: the send memory in use lately, which its trim keeps.)
     send::tick();
     let pressured = crate::residency::pressured();
@@ -7860,11 +7862,12 @@ fn late_threads() {
 /// With [`relay`]: waits until `done` says so of the line, looked at each
 /// time flights have landed. Counted as a settle for `why`, and its time
 /// as waiting for the card. The caller may hold the submission lock: the
-/// thread that lands flights never takes it.
-fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
+/// thread that lands flights never takes it. Returns `true` when it actually
+/// waited for at least one flight to land; `false` when nothing held it.
+fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) -> bool {
     let mut line = line();
     if done(&line) {
-        return;
+        return false;
     }
     LATE_STATS[1].fetch_add(1, Ordering::Relaxed);
     LATE_STATS[why].fetch_add(1, Ordering::Relaxed);
@@ -7910,6 +7913,7 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
     SUBMISSION_US[1].fetch_add(us, Ordering::Relaxed);
     #[cfg(feature = "diagnostics")]
     blamed(why, us);
+    true
 }
 
 /// Fills of upload memory that wait only for flights, made beside the
@@ -11618,6 +11622,14 @@ impl Host {
         ahead.part(12);
         next("submit: waiting for flights it reads from");
         let mut waited_for_flights = false;
+        // Steps the card took, and copies at their place that need flights' bytes
+        // all the same: only until those flights have landed (`DARNER_PLACED_WAIT`).
+        if let Some(taken) = &own
+            && !taken.placed_wait().is_empty()
+            && card_steps::wait_for_placed(taken.placed_wait())
+        {
+            waited_for_flights = true;
+        }
         // Fills left to [`beside`].
         let mut put_beside: Vec<(usize, usize)> = Vec::new();
         if !late {
@@ -11636,7 +11648,7 @@ impl Host {
             } else if relay_exact() && why == WHY_READ {
                 // Only until the flights that may write what is read have
                 // landed: their copy-back's end, not the card's other work.
-                relay_wait(why, |line| {
+                let _ = relay_wait(why, |line| {
                     blocked_by(line.blocking(), runs, false).is_none() && !card_steps::copied_read(&card_steps::copies(line), runs)
                 });
                 if watch_pipe::epoch_on() {
@@ -17125,10 +17137,23 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
         return;
     }
     // The copy failed: a source page is not there, or the destination is
-    // not all mapped. Then the destination stays as it is (the kernel may
-    // have written its first pages).
+    // not all mapped. Copy the committed 64 KiB pages and leave the rest.
     if title_dst && !ask_first && !crate::texture::committed(dst, len) {
-        crate::watch::lost("a copy of the title's", dst as usize, len);
+        const PAGE: usize = 64 << 10;
+        let (mut off, mut lost_any) = (0usize, false);
+        while off < len {
+            let here = dst as usize + off;
+            let n = ((here / PAGE + 1) * PAGE - here).min(len - off);
+            if crate::texture::committed(dst.wrapping_add(off), n) {
+                read_pieces(src.wrapping_add(off), dst.wrapping_add(off), n);
+            } else {
+                lost_any = true;
+            }
+            off += n;
+        }
+        if lost_any {
+            crate::watch::lost("a copy of the title's", dst as usize, len);
+        }
         return;
     }
     #[cfg(feature = "diagnostics")]
@@ -19443,6 +19468,28 @@ impl Meter {
                     lds_writes = darner_shader::emit::defrag_lds_sites().1,
                     "CS_DefragHeap_ComputeRelocations since start"
                 );
+            }
+            if crate::descriptor::host::release_stale_slots_on() {
+                let [slots, bytes] = crate::descriptor::host::STALE_RELEASED
+                    .each_ref()
+                    .map(|a| a.load(Ordering::Relaxed));
+                if slots > 0 {
+                    tracing::info!(
+                        slots,
+                        mb = bytes >> 20,
+                        "stale host descriptor slots nulled since start (DARNER_RELEASE_STALE_SLOTS=1)"
+                    );
+                }
+            }
+            if crate::draw::table_dedupe() {
+                let [reused, spared] = crate::draw::TABLE_DEDUPE
+                    .each_ref()
+                    .map(|a| a.swap(0, Ordering::Relaxed) as f64 / frames);
+                if reused > 0.0 {
+                    tracing::info!(
+                        "fresh descriptor tables reused by content per frame (DARNER_TABLE_DEDUPE=1): {reused:.1} tables ({spared:.0} slots spared)"
+                    );
+                }
             }
             #[cfg(feature = "diagnostics")]
             {

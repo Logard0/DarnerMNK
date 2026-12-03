@@ -735,6 +735,11 @@ pub(crate) struct State {
     /// Tables made afresh in this list: (table, slot count, contents) → first
     /// dynamic slot.
     fresh_tables: std::collections::HashMap<(u64, u32, u64), FreshTable, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    /// With [`table_dedupe`]: tables made afresh in this list by (title heap,
+    /// slot count, contents) → (first dynamic slot, the title table they were
+    /// made from), so a table of the same records at another address reuses
+    /// those slots.
+    fresh_by_content: std::collections::HashMap<(usize, u32, u64), (u32, u64), std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     /// The dynamic slots the list holds: title heap, host heap id, first,
     /// count; given back when the list has run, is reset or released.
     dynamic: Vec<(usize, u64, u32, u32)>,
@@ -840,6 +845,7 @@ impl State {
             SharedTables::let_go(heap, id, first, retire_resources);
         }
         self.fresh_tables.trim();
+        self.fresh_by_content.clear();
         self.recording = 0;
         self.root_srv_slots.trim();
         self.root_uav_slots.clear();
@@ -2207,6 +2213,7 @@ impl State {
         self.host_heaps = [0; 2];
         self.host_heaps_set = false;
         self.fresh_tables.trim();
+        self.fresh_by_content.clear();
         self.root_srv_slots.trim();
         self.root_uav_slots.clear();
         self.root_views.trim();
@@ -5524,6 +5531,7 @@ impl State {
         {
             self.host_pipeline = 0;
             self.host_roots[1] = 0;
+            self.last_depth_state = 0;
         }
         self.finish_depth_writes(list);
     }
@@ -6540,6 +6548,30 @@ impl State {
             }
             #[cfg(feature = "diagnostics")]
             crate::copystat::stage("tables.key", &mut mark);
+            // `DARNER_TABLE_DEDUPE=1`: reuse slots from an earlier table in the same list whose
+            // title records match word for word at another address of the same heap.
+            if table_dedupe() && !self.fresh_tables.contains_key(&key) {
+                let content = (std::ptr::from_ref(heap) as usize, n, key.2);
+                if let Some(&(first, other)) = self.fresh_by_content.get(&content)
+                    && (0..u64::from(n)).all(|k| {
+                        // SAFETY: descriptor slots in title memory (both tables were read above,
+                        // the other one when made in this list).
+                        unsafe {
+                            ((table + k * 32) as *const [u32; 3]).read_unaligned()
+                                == ((other + k * 32) as *const [u32; 3]).read_unaligned()
+                        }
+                    })
+                {
+                    self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new() });
+                    if let Some(title) = heap.index(table).filter(|first| first + n <= host.count()) {
+                        for k in (0..n).filter(|&k| n <= 64 || group.entry(k).is_some()) {
+                            host.slot_tabled(title + k);
+                        }
+                    }
+                    TABLE_DEDUPE[0].fetch_add(1, Ordering::Relaxed);
+                    TABLE_DEDUPE[1].fetch_add(u64::from(n), Ordering::Relaxed);
+                }
+            }
             if let Some(known) = self.fresh_tables.get_mut(&key) {
                 let first = known.first;
                 // This reader had it brought up to date, and nothing in the
@@ -6680,6 +6712,9 @@ impl State {
                 continue;
             };
             self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new() });
+            if table_dedupe() {
+                self.fresh_by_content.insert((std::ptr::from_ref(heap) as usize, n, key.2), (first, table));
+            }
             // A constant view's bytes are this list's (copied at its
             // submission), so a table holding one is not shared.
             let mut constants = false;
@@ -7771,6 +7806,7 @@ impl State {
             if self.ambient(list, p, role) {
                 self.host_pipeline = 0;
                 self.host_roots[1] = 0;
+                self.last_depth_state = 0;
             }
         }
         self.finish_depth_writes(list);
@@ -8040,6 +8076,19 @@ impl ReadyReader {
             && self.tested_depth == other.tested_depth
     }
 }
+
+/// `DARNER_TABLE_DEDUPE=1` (off): a descriptor table a draw needs made
+/// afresh whose records equal, word for word, those of a table made afresh
+/// at another address of the same heap in the same list reuses that table's
+/// dynamic slots instead of taking new ones (and is brought up to date for
+/// its reader as such a table is). Ported from readmet3xt-lab/foxhound `8ac66342`.
+pub(crate) fn table_dedupe() -> bool {
+    crate::asked_for!("DARNER_TABLE_DEDUPE")
+}
+
+/// Since the last frame-rate line: tables that reused another's slots
+/// ([`table_dedupe`]), and the slots they spared.
+pub(crate) static TABLE_DEDUPE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// A table made afresh in dynamic slots, in a list ([`State::tables`]).
 struct FreshTable {

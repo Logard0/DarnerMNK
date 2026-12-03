@@ -550,14 +550,21 @@ pub(crate) fn swap_chain(
     } else {
         None
     };
-    if let Some(proxy) = super::fsr_present_factory(factory) {
-        if let Some(chain) = make_swap_chain(ffx, &proxy, queue, hwnd, desc, ml) {
-            tracing::info!("FSR 3 frame generation: the display swap chain was created through Streamline's DXGI factory");
-            return Some(chain);
+    let try_factories = |choice: Option<MlProviders>| -> Option<IDXGISwapChain3> {
+        if let Some(proxy) = super::fsr_present_factory(factory) {
+            if let Some(chain) = make_swap_chain(ffx, &proxy, queue, hwnd, desc, choice) {
+                tracing::info!("FSR 3 frame generation: the display swap chain was created through Streamline's DXGI factory");
+                return Some(chain);
+            }
+            tracing::warn!("FSR 3 frame generation: Streamline's DXGI factory was refused; retrying with the native factory");
         }
-        tracing::warn!("FSR 3 frame generation: Streamline's DXGI factory was refused; retrying with the native factory");
-    }
-    let chain = make_swap_chain(ffx, factory, queue, hwnd, desc, ml);
+        make_swap_chain(ffx, factory, queue, hwnd, desc, choice)
+    };
+    let chain = try_factories(ml).or_else(|| {
+        ml?;
+        tracing::warn!("FSR frame generation: FidelityFX refused the FSR 4 swap chain; trying FSR 3 frame generation");
+        try_factories(None)
+    });
     if chain.is_none() {
         tracing::warn!("FSR 3 frame generation: FidelityFX did not make the swap chain; made as before, frame generation off");
     }

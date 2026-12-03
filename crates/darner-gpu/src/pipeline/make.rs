@@ -1446,6 +1446,16 @@ fn let_down_with(p: &Pending, kept: &AtomicUsize) {
     }
 }
 
+/// Whether a non-screen pipeline whose wait timed out is waited for again on
+/// later frames (`DARNER_PIPELINE_REWAIT=1`; off by default: later draws drop
+/// immediately until workers finish making it).
+fn rewait() -> bool {
+    crate::asked_for!("DARNER_PIPELINE_REWAIT")
+}
+
+/// Minimum elapsed wait before marking a non-screen pipeline as timed out.
+const TIMED_OUT_MIN: Duration = Duration::from_millis(100);
+
 /// Waits for `p` while frame `frame` has budget left.
 fn wait(p: &Pending, frame: u64) {
     wait_capped(p, frame, once_cap(p));
@@ -1454,7 +1464,7 @@ fn wait(p: &Pending, frame: u64) {
 /// As [`wait`], with `once` as the most `p` is waited for in the run.
 fn wait_capped(p: &Pending, frame: u64, once: Option<Duration>) {
     let screen = p.waits_as_screen();
-    if screen && p.ran_out.load(Ordering::Relaxed) {
+    if p.ran_out.load(Ordering::Relaxed) && (screen || !rewait()) {
         return;
     }
     let budget = if screen { screen_budget() } else { wait_budget() };
@@ -1533,6 +1543,23 @@ fn wait_capped(p: &Pending, frame: u64, once: Option<Duration>) {
             shaders = ?p.shaders,
             "a pass over the screen ran out its wait: later frames draw without it until it is made (DARNER_SCREEN_WAIT_ONCE)"
         );
+    }
+    if !screen
+        && !rewait()
+        && timed_out
+        && waited >= TIMED_OUT_MIN
+        && p.made.get().is_none()
+        && !p.ran_out.swap(true, Ordering::Relaxed)
+    {
+        static TIMED_OUT: AtomicU64 = AtomicU64::new(0);
+        let n = TIMED_OUT.fetch_add(1, Ordering::Relaxed) + 1;
+        if n.is_power_of_two() {
+            tracing::info!(
+                n,
+                ms = waited.as_millis() as u64,
+                "pipelines whose wait ran out: later frames draw without them until made (DARNER_PIPELINE_REWAIT=1 waits again)"
+            );
+        }
     }
     if screen && waited > Duration::from_millis(500) {
         tracing::info!(
@@ -3614,5 +3641,20 @@ mod tests {
         assert_ne!(sibling.queue_state.load(Ordering::Relaxed), NOT_QUEUED, "queued ahead");
         assert!(sibling.sibling.load(Ordering::Relaxed));
         assert_eq!(other.queue_state.load(Ordering::Relaxed), NOT_QUEUED, "another family");
+    }
+
+    /// A non-screen pipeline whose wait has already run out returns at once
+    /// when `DARNER_PIPELINE_REWAIT` is off, without sleeping on later frames.
+    #[test]
+    fn a_timed_out_non_screen_pipeline_is_not_waited_for_again() {
+        if std::env::var_os("DARNER_PIPELINE_REWAIT").is_some_and(|v| v == "1") {
+            return;
+        }
+        let p = Pending::new(Vec::new(), None);
+        p.queue_state.store(MAKING, Ordering::Relaxed);
+        p.ran_out.store(true, Ordering::Relaxed);
+        let began = Instant::now();
+        wait_capped(&p, u64::MAX - 20, None);
+        assert!(began.elapsed() < Duration::from_millis(50));
     }
 }

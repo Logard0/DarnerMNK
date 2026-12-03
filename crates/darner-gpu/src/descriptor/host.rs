@@ -199,6 +199,27 @@ impl Made {
 
 static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
+/// `DARNER_RELEASE_STALE_SLOTS=1` (off): host view slots made from a record
+/// whose view is gone (the title released its resource) are made null in a
+/// slow sweep, a window of slots a second, and the host resource each kept is
+/// retired after the lists in flight. Ported from readmet3xt-lab/foxhound `6b06f671`.
+pub(crate) fn release_stale_slots_on() -> bool {
+    crate::asked_for!("DARNER_RELEASE_STALE_SLOTS")
+}
+
+/// Since the start: slots made null by [`release_stale_slots_on`]'s sweep,
+/// and the bytes their kept resources had.
+pub(crate) static STALE_RELEASED: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Whether a slot seen made from record key `seen` (a view record: its
+/// generation part not 0) is to be made null, now that, under its lock, it
+/// holds key `now`, whose view is `now_alive`: only if the slot was not
+/// written again in between (the title's new write wins) and the view is gone.
+fn stale_release(seen: u64, now: u64, now_alive: bool) -> bool {
+    seen != 0 && seen >> 32 != 0 && now == seen && !now_alive
+}
+
 pub(crate) struct HostHeap {
     /// Identity of this host heap instance, checked by [`release`] so a stale
     /// list resetting after a title heap was replaced at the same address does
@@ -641,6 +662,15 @@ fn make_neutral(kind: Neutral) -> Option<ID3D12Resource> {
     }
 }
 
+/// Whether DXGI format `format` is read as integers: the UINT and SINT formats
+/// and the stencil planes' views.
+fn integer_format(format: u32) -> bool {
+    matches!(
+        format,
+        3 | 4 | 7 | 8 | 12 | 14 | 17 | 18 | 22 | 25 | 30 | 32 | 36 | 38 | 42 | 43 | 47 | 50 | 52 | 57 | 59 | 62 | 64
+    )
+}
+
 /// Makes the descriptor of a neutral stand-in ([`neutral_of`]) for a slot
 /// of `view` at `at`, if the view is a 2D texture's or an array's (with
 /// [`neutral_all_kinds`] also a 1D, 3D or cube texture's, of a stand-in of
@@ -653,11 +683,22 @@ fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Res
     const TEXTURE3D: u32 = 8;
     const TEXTURECUBE: u32 = 9;
     const TEXTURECUBE_ARRAY: u32 = 10;
-    let dimension = match view {
-        View::Shader(_, Some(desc)) => desc[1],
-        View::Placed(false, resource, desc) if resource[0] != 1 => desc[1],
-        _ => 0,
+    let (dimension, format) = match view {
+        View::Shader(_, Some(desc)) => (desc[1], desc[0]),
+        View::Placed(false, resource, desc) if resource[0] != 1 => (desc[1], desc[0]),
+        _ => (0, 0),
     };
+    // A view read as integers (UINT, SINT, a stencil plane) takes the typed null: the
+    // stand-in's view is UNORM, and an integer read of it is undefined (float, UNORM, SNORM
+    // and block-compressed views read it as neutral). Said once.
+    if integer_format(crate::resource::pc_format(format)) {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::info!(format, "a view read as integers gets a null view, not the neutral stand-in (said once)");
+        });
+        null_for(view, at);
+        return None;
+    }
     let all = neutral_all_kinds();
     let srv = |dimension, anonymous| D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: DXGI_FORMAT_R8G8B8A8_UNORM,
@@ -3860,6 +3901,55 @@ impl HostHeap {
         self.count
     }
 
+    /// [`release_stale_slots`]: of the host slots `[from, from + n)`, each
+    /// made from a record whose view is gone (its title resource released)
+    /// that still keeps a host resource gets a null view, and the resource is
+    /// retired after the lists in flight (`make_null`). The test is made again
+    /// under the slot's lock, where the title's writes of it are made: a slot
+    /// written again since (another record) is left as it is
+    /// ([`stale_release`]). Returns slots made null and the bytes their resources had.
+    pub(crate) fn release_stale(&self, from: usize, n: usize) -> (u64, u64) {
+        let (mut nulled, mut bytes) = (0, 0);
+        let end = from.saturating_add(n).min(self.kept.len()).min(self.keys_len());
+        for index in from..end {
+            let seen = self.made.get(index as u32).unwrap_or(0);
+            if seen == 0 || seen >> 32 == 0 || self.kept[index].lock().unwrap_or_else(|e| e.into_inner()).is_none() {
+                continue;
+            }
+            if super::record_alive(seen) {
+                continue;
+            }
+            let _made = self.made.lock(index as u32);
+            let now = self.made.get(index as u32).unwrap_or(0);
+            if !stale_release(seen, now, super::record_alive(now)) {
+                continue;
+            }
+            let held = self.kept[index]
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .map(crate::resource::host_bytes_of);
+            self.make_null(index as u32);
+            self.made.set(index as u32, 0);
+            if let Some(q) = self.quick.get(index) {
+                q.store(0, std::sync::atomic::Ordering::Release);
+            }
+            nulled += 1;
+            bytes += held.unwrap_or(0);
+        }
+        (nulled, bytes)
+    }
+
+    /// The slots [`Made`] has keys for.
+    fn keys_len(&self) -> usize {
+        self.made.keys.len()
+    }
+
+    /// Host slots in all.
+    pub(crate) fn slots(&self) -> usize {
+        self.kept.len()
+    }
+
     /// The GPU address of the table of element strides by title slot (view
     /// heaps).
     pub(crate) fn strides_gpu(&self) -> Option<u64> {
@@ -6605,6 +6695,18 @@ impl HostHeap {
         static HOLDS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let holds = *HOLDS.get_or_init(|| std::env::var_os("DARNER_SLOT_HOLDS").is_none_or(|v| v != "0"));
         let Some(host) = host() else { return };
+        // A title slot made a constant view is made from no view record any
+        // more: clear its record key (and the quick key) under the slot lock
+        // when `release_stale_slots_on()` is active so the sweep never takes it
+        // for a dead record's (`foxhound` `e622c1c1`).
+        let title = index < self.count;
+        let _made = (title && release_stale_slots_on()).then(|| self.made.lock(index));
+        if title {
+            self.made.set(index, 0);
+            if let Some(q) = self.quick.get(index as usize) {
+                q.store(0, std::sync::atomic::Ordering::Release);
+            }
+        }
         let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
             BufferLocation: gpu,
             SizeInBytes: constant_bytes(size),
@@ -8647,6 +8749,14 @@ impl Kin {
 
 /// [`Kin`] of the view `old`, which a slot shows, and `new`.
 fn kin(old: &View, new: &View) -> Kin {
+    /// `D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL`.
+    const TARGET: u32 = 0x3;
+    // (A view description's format is word 0, its component mapping word 2.)
+    let read_alike = |from: &[u32], to: &[u32]| {
+        crate::resource::family(crate::resource::pc_format(from[0]))
+            == crate::resource::family(crate::resource::pc_format(to[0]))
+            && from[2] == to[2]
+    };
     if same_placed_texture(old, new) {
         return Kin::Same;
     }
@@ -8654,25 +8764,38 @@ fn kin(old: &View, new: &View) -> Kin {
         if a[0] == 1 || b[0] == 1 || from[1] != to[1] {
             return Kin::None;
         }
-        // (Width, 64 bits, height, depth and levels, format: words 4 to 8.)
+        // (Width, 64 bits, height, depth and levels, format: words 4 to 8;
+        // the flags word 12.)
         if a[0] == b[0] && a[2..13] == b[2..13] {
             return Kin::Moved;
         }
         let (wide, high) = ([a[4], b[4]].map(u64::from), [a[6], b[6]].map(u64::from));
         return if from[0] == to[0] && a[0] == b[0] && wide[0] * high[1] == wide[1] * high[0] {
             Kin::Sized
-        } else {
+        } else if read_alike(from, to) && (a[12] | b[12]) & TARGET == 0 {
             Kin::Other
+        } else {
+            Kin::None
         };
     }
-    let dimension = |view: &View| match view {
-        View::Placed(false, resource, desc) if resource[0] != 1 => desc[1],
-        View::Shader(r, Some(desc)) if crate::resource::buffer_bytes(*r as crate::object::This).is_none() => desc[1],
-        _ => 0,
+    // Dimension, the view's words, and whether its texture is drawn into.
+    let look = |view: &View| -> Option<(u32, [u32; 3], bool)> {
+        match view {
+            View::Placed(false, resource, desc) if resource[0] != 1 => {
+                Some((desc[1], [desc[0], desc[1], desc[2]], resource[12] & TARGET != 0))
+            }
+            View::Shader(r, Some(desc)) if crate::resource::buffer_bytes(*r as crate::object::This).is_none() => {
+                Some((desc[1], [desc[0], desc[1], desc[2]], crate::resource::drawn_into(*r as crate::object::This)))
+            }
+            _ => None,
+        }
     };
-    match (dimension(old), dimension(new)) {
-        (0, _) | (_, 0) => Kin::None,
-        (a, b) if a == b => Kin::Other,
+    match (look(old), look(new)) {
+        (Some((a, from, old_target)), Some((b, to, new_target)))
+            if a != 0 && a == b && read_alike(&from, &to) && !old_target && !new_target =>
+        {
+            Kin::Other
+        }
         _ => Kin::None,
     }
 }
@@ -9465,6 +9588,24 @@ mod tests {
         assert_eq!(range(1024, 0, u64::MAX), Some((0, 256)), "the length is cut");
     }
 
+    /// The sweep of stale slots never undoes a write the title made in between:
+    /// a slot seen made from a dead record but written again (another record
+    /// or a constant view) before its lock was taken is left as it is; one
+    /// still made from the dead record is made null; one whose record is alive
+    /// is kept (`foxhound` `6b06f671`, `e622c1c1`).
+    #[test]
+    fn a_stale_slot_written_again_keeps_the_new_write() {
+        let dead = 7u64 << 32 | 42;
+        let new = 8u64 << 32 | 42;
+        assert!(stale_release(dead, dead, false), "still the dead record: made null");
+        assert!(!stale_release(dead, new, false), "written again in between: the new write wins");
+        assert!(!stale_release(dead, new, true), "written again with a live record: kept");
+        assert!(!stale_release(dead, dead, true), "the record is alive after all: kept");
+        assert!(!stale_release(0, 0, false), "never made from a record");
+        assert!(!stale_release(42, 42, false), "a key with no generation is not a view record");
+        assert!(!stale_release(dead, 0, false), "a constant view written over a dead record's slot is kept");
+    }
+
     /// Why a request was refused or cut, which is what the counters report.
     #[test]
     fn the_cause_is_the_one_the_counters_would_report() {
@@ -9826,6 +9967,18 @@ mod tests {
         assert_eq!(view_stride(&uav(12, 0, 0)), Some(8));
     }
 
+    /// Views read as integers get no neutral stand-in; float, UNORM, SNORM and
+    /// block-compressed views do.
+    #[test]
+    fn integer_views_get_no_gray_stand_in() {
+        for format in [42, 43, 30, 62, 47, 22, 25] {
+            assert!(integer_format(format), "{format}");
+        }
+        for format in [2, 10, 26, 28, 29, 31, 41, 46, 61, 71, 83, 95, 98] {
+            assert!(!integer_format(format), "{format}");
+        }
+    }
+
     /// What may stand for a texture that is not there yet: one of its kind in
     /// another place or size; another one only if asked; nothing a shader
     /// cannot read in its place.
@@ -9848,7 +10001,18 @@ mod tests {
         assert_eq!(kin(&old, &view(texture, 98, 4, 0x2000_0000)), Kin::Moved);
         assert_eq!(kin(&old, &view(twice, 98, 4, 0x2000_0000)), Kin::Sized);
         assert_eq!(kin(&old, &view(square, 98, 4, 0x2000_0000)), Kin::Other);
-        assert_eq!(kin(&old, &view(twice, 83, 4, 0x2000_0000)), Kin::Other);
+        // Another texture stands in only if it is read the same way: a format of the same
+        // family (the sRGB view of 98 is 99), the same mapping, and not drawn into.
+        assert_eq!(kin(&old, &view(square, 99, 4, 0x2000_0000)), Kin::Other);
+        assert_eq!(kin(&old, &view(twice, 83, 4, 0x2000_0000)), Kin::None);
+        let mut swizzled = view(square, 98, 4, 0x2000_0000);
+        if let View::Placed(_, _, desc) = &mut swizzled {
+            desc[2] = 0x1688;
+        }
+        assert_eq!(kin(&old, &swizzled), Kin::None);
+        let mut target = square;
+        target[12] = 0x1;
+        assert_eq!(kin(&old, &view(target, 98, 4, 0x2000_0000)), Kin::None);
         assert_eq!(kin(&old, &view(texture, 98, 9, 0x2000_0000)), Kin::None);
         assert_eq!(kin(&old, &view(buffer, 98, 1, 0x2000_0000)), Kin::None);
         for (kin, kept) in [(Kin::Same, [true; 3]), (Kin::Moved, [false, true, true]), (Kin::Sized, [false, true, true]), (Kin::Other, [false, false, true]), (Kin::None, [false; 3])] {

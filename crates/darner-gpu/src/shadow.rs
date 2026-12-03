@@ -12843,6 +12843,17 @@ pub(crate) fn heap_used(shadow: &Shadow) {
     }
 }
 
+/// `DARNER_LOOSE_READ=1` (off): with `DARNER_WINDOW_TAILS` or a grid finer
+/// than the cell, every ask of a root view, and every sized ask, took the
+/// windows' table for writing to choose its window, and recording threads
+/// queued behind each other there. With it the choice is looked up under the
+/// read lock first; only a window not there yet takes the write lock.
+/// Port of readmet3xt-lab/foxhound `c9d1c418` (from VIctory-SandBar d0132b24,
+/// GPL-3.0). Read once.
+fn loose_read() -> bool {
+    crate::asked_for!("DARNER_LOOSE_READ")
+}
+
 fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Shadow>> {
     let (cell, _) = window_of(address, end, WINDOW);
     let named = named_window(address, end, unsized_ask, window(), reach());
@@ -12877,6 +12888,19 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     if !(unsized_ask && tails()) && !(any && fine() && !unsized_ask) {
         let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
         if let Some(shadow) = map.get(&named) {
+            note(shadow);
+            return Some(shadow.clone());
+        }
+    } else if loose_read() {
+        let reach = reach();
+        let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+        let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
+        let key = if unsized_ask && tails() {
+            longest_tail(there, address, end, reach).unwrap_or_else(|| tail_of(address, end, reach))
+        } else {
+            holder(there, address, end).unwrap_or(named)
+        };
+        if let Some(shadow) = map.get(&key) {
             note(shadow);
             return Some(shadow.clone());
         }

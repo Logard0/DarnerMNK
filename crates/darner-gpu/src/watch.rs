@@ -5696,6 +5696,35 @@ pub fn title_memory_remapping_of(ranges: &[(usize, usize)]) -> Remapping {
     Remapping(changing, alone)
 }
 
+/// The title changes the CPU protection of `[at, at + len)` itself (`change`
+/// runs under the guards' lock after opening any guarded blocks in range, so
+/// no ask/refresh thread re-guards them before `VirtualProtect` runs).
+pub fn title_memory_protecting<R>(at: usize, len: usize, change: impl FnOnce() -> R) -> R {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static OPENED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    if len == 0 {
+        return change();
+    }
+    let end = at.saturating_add(len);
+    let mut g = guards();
+    let blocks: Vec<usize> = g.protected.range(at / BLOCK..end.div_ceil(BLOCK)).collect();
+    if !blocks.is_empty() {
+        unguard(&mut g, &blocks);
+        let calls = OPENED[0].fetch_add(1, Relaxed) + 1;
+        let opened = OPENED[1].fetch_add(blocks.len() as u64, Relaxed) + blocks.len() as u64;
+        if calls.is_power_of_two() {
+            tracing::info!(
+                calls,
+                blocks = opened,
+                "the title changed the protection of memory the write watch guarded: those blocks are checked again"
+            );
+        }
+    }
+    let answer = change();
+    drop(g);
+    answer
+}
+
 /// What a read of title memory in place holds ([`title_memory_reading`]).
 pub struct Reading(#[allow(dead_code)] Held);
 
