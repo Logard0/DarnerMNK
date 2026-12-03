@@ -5372,7 +5372,9 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
             return;
         }
     }
-    {
+    // No block of the range read-only by our hand: nothing to count or open,
+    // and the guards' lock is not taken ([`lock_trim`]).
+    if !(lock_trim() && !PROTECTED.any(at / BLOCK, end.div_ceil(BLOCK))) {
         let mut g = guards();
         let guarded = g.protected.range(at / BLOCK..end.div_ceil(BLOCK)).count() as u64;
         if pages {
@@ -5384,6 +5386,16 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
     }
     // A placed texture there changed with no descriptor written.
     crate::descriptor::host::page_written(at, len);
+}
+
+/// Whether [`title_memory_written`] leaves the guards' lock alone for a range
+/// with no block set in [`PROTECTED`] (`DARNER_LOCK_TRIM`, on by default; `=0`
+/// takes it every time, as before). DirectStorage's workers call it for every
+/// request they write, and each took the lock the faults and the refreshes
+/// wait on, mostly to find nothing guarded there.
+fn lock_trim() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DARNER_LOCK_TRIM").is_none_or(|v| v != "0"))
 }
 
 /// The runtime mapped a view of the physical bytes `[offset, offset + len)`
@@ -6514,6 +6526,57 @@ mod tests {
         );
         // SAFETY: our allocation.
         unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
+    }
+
+    /// Every block in `guards().protected` keeps its bit in [`PROTECTED`]
+    /// across guarding, fast-path/slow-path writes, and unmapping.
+    #[test]
+    fn every_guarded_block_has_its_protected_bit() {
+        let _one = crate::watch::one_view_test();
+        use crate::memcalls::sys::{
+            CreateFileMappingW, FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile,
+            UnmapViewOfFile,
+        };
+        // SAFETY: a pagefile section of four blocks, mapped read-write.
+        let view = unsafe {
+            let section = CreateFileMappingW(
+                -1isize as _,
+                std::ptr::null(),
+                PAGE_READWRITE,
+                0,
+                (4 * BLOCK) as u32,
+                std::ptr::null(),
+            );
+            assert!(!section.is_null());
+            MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, 4 * BLOCK).Value as usize
+        };
+        assert_ne!(view, 0);
+        let (first, last) = (view / BLOCK, view / BLOCK + 4);
+        let subset = |when: &str| {
+            let g = guards();
+            for block in g.protected.range(first..last) {
+                assert!(
+                    PROTECTED.any(block, block + 1),
+                    "{when}: block {block} guarded without its bit"
+                );
+            }
+        };
+        assert!(guard(view, view + 4 * BLOCK).is_some());
+        subset("guarded");
+        assert!(guards().protected.range(first..last).count() > 0, "the view was guarded");
+        // Opened by a write the guards do not see: no block keeps the set without the bit.
+        title_memory_written(view + BLOCK + 8, 16, true);
+        subset("one block opened");
+        // Written where nothing is guarded any more: the fast path's answer is the slow path's.
+        let before = guards().protected.range(first..last).count();
+        title_memory_written(view + BLOCK + 8, 16, true);
+        assert_eq!(guards().protected.range(first..last).count(), before);
+        subset("written again");
+        // Before the view goes, as the runtime does (the address may be another test's the moment it is free).
+        title_memory_unmapping(view, 4 * BLOCK);
+        subset("unmapped");
+        // SAFETY: our view.
+        unsafe { UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: view as *mut _ }) };
     }
 
     /// A kernel read into a guarded view block fails; opened first, it
