@@ -470,12 +470,43 @@ fn scale_key_sticks(mut pad: PadState, factor: f32, in_menu: bool, scale_right: 
     pad
 }
 
-fn scale_key_sticks_live(pad: PadState, scale_right: bool) -> PadState {
+fn scale_key_sticks_with_menu(pad: PadState, in_menu: bool, scale_right: bool) -> PadState {
     let factor = darner_gpu::key_stick_menu();
     if factor >= 1.0 {
         return pad;
     }
-    scale_key_sticks(pad, factor, crate::mousehook::is_menu_or_paused(), scale_right)
+    scale_key_sticks(pad, factor, in_menu, scale_right)
+}
+
+fn scale_key_sticks_live(pad: PadState, scale_right: bool) -> PadState {
+    scale_key_sticks_with_menu(pad, crate::mousehook::is_menu_or_paused(), scale_right)
+}
+
+/// 256-bit virtual-key membership bitset for O(1) lookups on the 8 ms poll path.
+#[derive(Default, Clone, Copy)]
+struct KeyBits([u64; 4]);
+
+impl KeyBits {
+    #[inline]
+    fn set(&mut self, vk: u8) {
+        self.0[usize::from(vk >> 6)] |= 1u64 << (vk & 63);
+    }
+
+    #[inline]
+    fn set_with_generic_mod(&mut self, vk: u8) {
+        self.set(vk);
+        match vk {
+            0xA0 | 0xA1 => self.set(0x10),
+            0xA2 | 0xA3 => self.set(0x11),
+            0xA4 | 0xA5 => self.set(0x12),
+            _ => {}
+        }
+    }
+
+    #[inline]
+    fn has(&self, vk: u8) -> bool {
+        (self.0[usize::from(vk >> 6)] & (1u64 << (vk & 63))) != 0
+    }
 }
 
 
@@ -535,12 +566,12 @@ fn bindings_only() -> bool {
 
 #[cfg(windows)]
 pub(super) fn seat_claims_key(b: &mnk::Bindings, seat: VehicleSeat, vk: u8) -> bool {
-    let matches_any = |keys: &[u8]| keys.iter().any(|&k| modifier_matches(k, vk));
+    let matches_any = |keys: &[u8]| keys.iter().any(|&k| modifier_matches(k, vk) || modifier_matches(vk, k));
     match seat {
         VehicleSeat::Driver => {
             matches_any(&b.car_horn)
                 || matches_any(&b.car_headlights)
-                || matches!(vk, 0x10 | 0x11 | 0xA0..=0xA3)
+                || matches!(vk, 0x10 | 0xA0 | 0xA1)
         }
         VehicleSeat::AircraftPilot => {
             matches_any(&b.air_rudder_left)
@@ -654,13 +685,56 @@ fn mouse_mask_allowed(
     !f1_open && captured && !in_menu && !map_active && !wheel_active && !gamepad_only
 }
 
+#[cfg(windows)]
+fn apply_wheel_toggle(
+    driving: bool,
+    f1_open: bool,
+    in_menu: bool,
+    map_active: bool,
+    wheel_active: bool,
+    lb_now: bool,
+    esc_now: bool,
+) -> bool {
+    static WHEEL_TOGGLE_STATE: Mutex<(bool, bool, bool)> = Mutex::new((false, false, false));
+    let mut wt = lock(&WHEEL_TOGGLE_STATE);
+    if !driving && darner_gpu::wheel_toggle() && !f1_open && !in_menu && !map_active {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
+        // Read physical LMB directly while captured: `mouse_mask` is zeroed during `wheel_active`.
+        let lmb_now = mouse_captured()
+            && !SWALLOW_LMB.load(Ordering::Relaxed)
+            // SAFETY: queries async LMB state for click-to-close wheel toggle.
+            && unsafe { GetAsyncKeyState(i32::from(VK_LBUTTON)) } < 0;
+        let (ref mut toggled, ref mut prev_lb, ref mut prev_lmb) = *wt;
+        step_wheel_toggle(toggled, prev_lb, prev_lmb, lb_now, lmb_now, esc_now, wheel_active)
+    } else {
+        *wt = (false, false, false);
+        false
+    }
+}
+
+fn apply_steer_ramp(driving: bool, raw_left_x: f32) -> f32 {
+    static STEER_RAMP_STATE: Mutex<(f32, Option<Instant>)> = Mutex::new((0.0, None));
+    let mut st = lock(&STEER_RAMP_STATE);
+    if !cfg!(test) && driving && darner_gpu::steer_ramp() {
+        let now = Instant::now();
+        let dt_s = st.1.map_or(0.008, |last| now.duration_since(last).as_secs_f32());
+        let next = step_steer_ramp(st.0, raw_left_x, dt_s);
+        *st = (next, Some(now));
+        next
+    } else {
+        *st = (0.0, None);
+        raw_left_x
+    }
+}
+
 /// The stand-in pad from `bindings.ini` alone: `bindings`'s buttons, triggers, sticks,
 /// combos and hold pulses. Driving, MoveUp and MoveDown also press the right and left triggers,
 /// as the table's W and S do.
 #[cfg(windows)]
-fn bound_only_pad(
+fn bound_only_pad_inner(
     b: &mnk::Bindings,
     seat: VehicleSeat,
+    allow_holds: bool,
     held: impl Fn(u8) -> bool + Copy,
 ) -> PadState {
     let driving = seat == VehicleSeat::Driver;
@@ -672,7 +746,9 @@ fn bound_only_pad(
     });
     let (combo_buttons, combo_lt, combo_rt) = eval_combos(b, seat, lt_axis, held);
     buttons |= combo_buttons;
-    buttons |= mnk::poll_hold_pulses(&b.holds, |vk| !seat_claims_key(b, seat, vk) && held(vk));
+    if allow_holds {
+        buttons |= mnk::poll_hold_pulses(&b.holds, |vk| !seat_claims_key(b, seat, vk) && held(vk));
+    }
     let lt = lt_axis.max(combo_lt);
     let rt = rt_axis.max(combo_rt);
     let (left_x, up, down) = (axis(3) - axis(2), axis(5), axis(4));
@@ -694,20 +770,21 @@ fn bound_only_pad(
     }
 }
 
+#[cfg(all(test, windows))]
+fn bound_only_pad(
+    b: &mnk::Bindings,
+    seat: VehicleSeat,
+    held: impl Fn(u8) -> bool + Copy,
+) -> PadState {
+    bound_only_pad_inner(b, seat, true, held)
+}
+
 fn fallback_for_seat(keys: &[KeyState], seat: VehicleSeat) -> PadState {
     // The legacy sampler recenters the cursor; raw-input aiming owns it in native mode.
     #[cfg(windows)]
     if !native_mouse_enabled() && let Some(state) = mnk::sample() {
         return scale_key_sticks_live(state, false);
     }
-    let on_key = |vk: u8| -> f32 {
-        if keys.iter().any(|k| pad_key(k) == vk) {
-            1.0
-        } else {
-            0.0
-        }
-    };
-    let on = |control| on_key(fallback_key(control));
     let driving = seat == VehicleSeat::Driver;
     // With mouse and keyboard on, `bindings.ini`'s buttons count, and a key it binds
     // drives only what it binds there, not also the table's button (F was the left
@@ -715,14 +792,27 @@ fn fallback_for_seat(keys: &[KeyState], seat: VehicleSeat) -> PadState {
     #[cfg(windows)]
     let bindings = if cfg!(test) { None } else { mnk::snapshot() };
     #[cfg(windows)]
-    let allow_mouse = !cfg!(test)
-        && bindings.is_some()
-        && mouse_mask_allowed(
+    let (f1_open, in_menu, map_active, wheel_active) = if !cfg!(test) {
+        (
             darner_gpu::SETTINGS_MENU_OPEN.load(Ordering::Relaxed),
-            mouse_captured(),
             crate::mousehook::is_menu_or_paused(),
             crate::mousehook::is_map_active(),
             crate::mousehook::is_radial_wheel_active(),
+        )
+    } else {
+        (false, false, false, false)
+    };
+    #[cfg(not(windows))]
+    let in_menu = false;
+    #[cfg(windows)]
+    let allow_mouse = !cfg!(test)
+        && bindings.is_some()
+        && mouse_mask_allowed(
+            f1_open,
+            mouse_captured(),
+            in_menu,
+            map_active,
+            wheel_active,
             matches!(controls(), Controls::Gamepad | Controls::DualSense),
         );
     #[cfg(windows)]
@@ -756,24 +846,54 @@ fn fallback_for_seat(keys: &[KeyState], seat: VehicleSeat) -> PadState {
     } else {
         0
     };
-    let key_or_mouse_held = |vk: u8| -> bool {
-        #[cfg(windows)]
-        if matches!(vk, mnk::WHEEL_UP | mnk::WHEEL_DOWN) {
-            return wheel_key == Some(vk);
+    let mut pad_bits = KeyBits::default();
+    let mut held_bits = KeyBits::default();
+    for k in keys {
+        let pk = pad_key(k);
+        pad_bits.set(pk);
+        held_bits.set_with_generic_mod(pk);
+        held_bits.set_with_generic_mod(k.virtual_key);
+    }
+    #[cfg(windows)]
+    if let Some(wvk) = wheel_key {
+        held_bits.set(wvk);
+    }
+    #[cfg(windows)]
+    if mouse_mask != 0 {
+        for vk in [1u8, 2, 4, 5, 6] {
+            if (mouse_mask & (1 << vk)) != 0 {
+                held_bits.set(vk);
+            }
         }
-        #[cfg(windows)]
-        if matches!(vk, 1..=6) && (mouse_mask & (1 << vk)) != 0 {
-            return true;
-        }
-        keys.iter()
-            .any(|k| modifier_matches(vk, pad_key(k)) || modifier_matches(vk, k.virtual_key))
-    };
+    }
+    let on_key = |vk: u8| -> f32 { if pad_bits.has(vk) { 1.0 } else { 0.0 } };
+    let on = |control| on_key(fallback_key(control));
+    let key_or_mouse_held = |vk: u8| -> bool { held_bits.has(vk) };
     // `DARNER_BINDINGS_ONLY=1`: the file's keys replace the table's, buttons, triggers and the
     // left stick alike, and the table's look keys (I/J/K/L) are off (the mouse looks); a key the
     // file does not list does nothing (codeberg #312: View = M still fired on Tab).
     #[cfg(windows)]
     if bindings_only() && let Some(b) = &bindings {
-        return scale_key_sticks_live(bound_only_pad(b, seat, key_or_mouse_held), true);
+        let suppress_holds = !cfg!(test) && (f1_open || in_menu || map_active);
+        let mut pad = bound_only_pad_inner(b, seat, !suppress_holds, key_or_mouse_held);
+        if !cfg!(test) {
+            if suppress_holds {
+                mnk::clear_hold_pulses();
+            }
+            if apply_wheel_toggle(
+                driving,
+                f1_open,
+                in_menu,
+                map_active,
+                wheel_active,
+                (pad.buttons & LEFT_SHOULDER) != 0,
+                key_or_mouse_held(0x1B),
+            ) {
+                pad.buttons |= LEFT_SHOULDER;
+            }
+            pad.left_x = apply_steer_ramp(driving, pad.left_x);
+        }
+        return scale_key_sticks_with_menu(pad, in_menu, true);
     }
     let axis = |idx: usize, fallback_control: PadControl| -> f32 {
         #[cfg(windows)]
@@ -838,30 +958,27 @@ fn fallback_for_seat(keys: &[KeyState], seat: VehicleSeat) -> PadState {
         buttons |= combo_buttons;
         combo_lt = c_lt;
         combo_rt = c_rt;
-        buttons |= mnk::poll_hold_pulses(&b.holds, |vk| !seat_claims_key(b, seat, vk) && key_or_mouse_held(vk));
+        if !cfg!(test) && (f1_open || in_menu || map_active) {
+            mnk::clear_hold_pulses();
+        } else {
+            buttons |= mnk::poll_hold_pulses(&b.holds, |vk| !seat_claims_key(b, seat, vk) && key_or_mouse_held(vk));
+        }
     }
     #[cfg(windows)]
     if !cfg!(test) {
         if bindings.is_none() {
             buttons |= seat_context_buttons(None, seat, false, key_or_mouse_held);
         }
-        static WHEEL_TOGGLE_STATE: Mutex<(bool, bool, bool)> = Mutex::new((false, false, false));
-        let mut wt = lock(&WHEEL_TOGGLE_STATE);
-        if !driving
-            && darner_gpu::wheel_toggle()
-            && !darner_gpu::SETTINGS_MENU_OPEN.load(Ordering::Relaxed)
-        {
-            let lb_now = (buttons & LEFT_SHOULDER) != 0;
-            let lmb_now = key_or_mouse_held(1);
-            let esc_now = key_or_mouse_held(0x1B);
-            let wheel_active = crate::mousehook::is_radial_wheel_active();
-            let (ref mut toggled, ref mut prev_lb, ref mut prev_lmb) = *wt;
-            if step_wheel_toggle(toggled, prev_lb, prev_lmb, lb_now, lmb_now, esc_now, wheel_active)
-            {
-                buttons |= LEFT_SHOULDER;
-            }
-        } else {
-            *wt = (false, false, false);
+        if apply_wheel_toggle(
+            driving,
+            f1_open,
+            in_menu,
+            map_active,
+            wheel_active,
+            (buttons & LEFT_SHOULDER) != 0,
+            key_or_mouse_held(0x1B),
+        ) {
+            buttons |= LEFT_SHOULDER;
         }
     }
     let lt = lt_axis.max(combo_lt);
@@ -874,21 +991,7 @@ fn fallback_for_seat(keys: &[KeyState], seat: VehicleSeat) -> PadState {
     let look_right = axis(7, PadControl::RightStickRight);
     let look_down = axis(8, PadControl::RightStickDown);
     let look_up = axis(9, PadControl::RightStickUp);
-    let raw_left_x = move_right - move_left;
-    let left_x = {
-        static STEER_RAMP_STATE: Mutex<(f32, Option<Instant>)> = Mutex::new((0.0, None));
-        let mut st = lock(&STEER_RAMP_STATE);
-        if !cfg!(test) && driving && darner_gpu::steer_ramp() {
-            let now = Instant::now();
-            let dt_s = st.1.map_or(0.008, |last| now.duration_since(last).as_secs_f32());
-            let next = step_steer_ramp(st.0, raw_left_x, dt_s);
-            *st = (next, Some(now));
-            next
-        } else {
-            *st = (0.0, None);
-            raw_left_x
-        }
-    };
+    let left_x = apply_steer_ramp(driving, move_right - move_left);
     let (left_trigger, right_trigger, left_y) = if driving {
         (
             lt.max(move_down),
@@ -898,7 +1001,7 @@ fn fallback_for_seat(keys: &[KeyState], seat: VehicleSeat) -> PadState {
     } else {
         (lt, rt, move_up - move_down)
     };
-    scale_key_sticks_live(
+    scale_key_sticks_with_menu(
         PadState {
             buttons,
             left_trigger,
@@ -908,6 +1011,7 @@ fn fallback_for_seat(keys: &[KeyState], seat: VehicleSeat) -> PadState {
             right_x: look_right - look_left,
             right_y: look_up - look_down,
         },
+        in_menu,
         true,
     )
 }
@@ -4543,24 +4647,14 @@ mod host {
             {
                 return Vec::new();
             }
-            let mut down = scripted();
-            let scripted_keys = down.len();
-            if focused() {
-                // Left/right modifier keys only, as devices report them; no
-                // mouse buttons (below 0x08).
-                let held: Vec<u8> = (0x08..=0xFE_u8)
-                    .filter(|vk| !(0x10..=0x12).contains(vk) && !down.contains(vk))
-                    // SAFETY: plain queries.
-                    .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0)
-                    .collect();
-                down.extend(held);
-            }
-            down.into_iter()
-                .enumerate()
-                .map(|(i, vk)| KeyState {
+            let scripted_down = scripted();
+            let scripted_keys = scripted_down.len();
+            let mut out = Vec::with_capacity(scripted_keys + 8);
+            for vk in scripted_down {
+                out.push(KeyState {
                     // A scripted letter is the stand-in pad's key of that
                     // name, where a US layout has it (`pad_key`).
-                    scan_code: (i < scripted_keys).then_some(vk).and_then(super::letter_position).unwrap_or_else(|| {
+                    scan_code: super::letter_position(vk).unwrap_or_else(|| {
                         // SAFETY: plain query.
                         unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX) }
                     }),
@@ -4568,8 +4662,29 @@ mod host {
                     // shortcut: no characters (code point 0);
                     // the title reads scan codes and virtual keys only.
                     ..Default::default()
-                })
-                .collect()
+                });
+            }
+            if focused() {
+                // Left/right modifier keys only, as devices report them; no
+                // mouse buttons (below 0x08).
+                for vk in 0x08..=0xFE_u8 {
+                    if (0x10..=0x12).contains(&vk)
+                        || out[..scripted_keys].iter().any(|k| k.virtual_key == vk)
+                    {
+                        continue;
+                    }
+                    // SAFETY: plain async key state query.
+                    if unsafe { GetAsyncKeyState(i32::from(vk)) } < 0 {
+                        out.push(KeyState {
+                            // SAFETY: plain scan-code query.
+                            scan_code: unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX) },
+                            virtual_key: vk,
+                            ..Default::default()
+                        });
+                    }
+                }
+            }
+            out
         }
 
         fn rumble(&mut self, slot: usize, low: u16, high: u16) {
@@ -5980,6 +6095,30 @@ mod tests {
         assert!(modifier_matches(0x12, 0xA5));
         assert!(modifier_matches(b'F', b'F'));
         assert!(!modifier_matches(b'F', b'G'));
+
+        let mut bits = KeyBits::default();
+        bits.set_with_generic_mod(0xA0);
+        bits.set_with_generic_mod(0xA3);
+        bits.set_with_generic_mod(b'F');
+        assert!(bits.has(0x10));
+        assert!(bits.has(0xA0));
+        assert!(!bits.has(0xA1));
+        assert!(bits.has(0x11));
+        assert!(bits.has(0xA3));
+        assert!(!bits.has(0x12));
+        assert!(bits.has(b'F'));
+        assert!(!bits.has(b'G'));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn seat_claims_key_is_symmetric_for_modifiers() {
+        let b = mnk::parse_for_test("CarHorn = 0xA0\nCarHeadlights = Ctrl\n");
+        assert!(seat_claims_key(&b, VehicleSeat::Driver, 0x10));
+        assert!(seat_claims_key(&b, VehicleSeat::Driver, 0xA0));
+        assert!(seat_claims_key(&b, VehicleSeat::Driver, 0x11));
+        assert!(seat_claims_key(&b, VehicleSeat::Driver, 0xA2));
+        assert!(seat_claims_key(&b, VehicleSeat::Driver, 0xA3));
     }
 
     #[test]
@@ -6084,7 +6223,8 @@ mod tests {
         assert!(seat_claims_key(&def, VehicleSeat::Driver, b'H'));
         assert!(seat_claims_key(&def, VehicleSeat::Driver, 0x10));
         assert!(seat_claims_key(&def, VehicleSeat::Driver, 0xA0));
-        assert!(seat_claims_key(&def, VehicleSeat::Driver, 0xA2));
+        assert!(!seat_claims_key(&def, VehicleSeat::Driver, 0xA2));
+        assert!(!seat_claims_key(&def, VehicleSeat::Driver, 0x11));
         assert!(!seat_claims_key(&def, VehicleSeat::None, b'E'));
         assert!(seat_claims_key(&def, VehicleSeat::AircraftPilot, b'Q'));
         assert!(seat_claims_key(&def, VehicleSeat::AircraftPilot, b'E'));
@@ -6130,10 +6270,12 @@ mod tests {
             seat_context_buttons(Some(&custom), VehicleSeat::AircraftPilot, false, |vk| vk == b'Z' || vk == b'C' || vk == b'L'),
             X | B | LEFT_STICK
         );
-        // Bike/boat pitch uses LShift/LCtrl while suppressing LS=Shift and B=Ctrl.
-        let bike_pitch = bound_only_pad(&custom, VehicleSeat::Driver, |vk| vk == 0xA0 || vk == 0xA2);
+        // Bike/boat pitch uses LShift/LCtrl; LS=Shift is suppressed while B=Ctrl remains active.
+        let bike_pitch = bound_only_pad(&custom, VehicleSeat::Driver, |vk| {
+            modifier_matches(vk, 0xA0) || modifier_matches(vk, 0xA2)
+        });
         assert_eq!(bike_pitch.left_y, 0.0);
-        assert_eq!(bike_pitch.buttons, 0);
+        assert_eq!(bike_pitch.buttons, B);
         let pitch_up = bound_only_pad(&custom, VehicleSeat::Driver, |vk| vk == 0xA0);
         assert_eq!(pitch_up.left_y, 1.0);
         assert_eq!(pitch_up.buttons, 0);

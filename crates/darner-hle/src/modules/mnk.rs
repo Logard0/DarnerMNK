@@ -598,9 +598,13 @@ fn step_hold_pulses(
     mut is_held: impl FnMut(u8) -> bool,
 ) -> u32 {
     let mut now_down = [false; 256];
+    let mut held_bits = 0u32;
     for &(vk, bit) in holds {
         let down = is_held(vk);
         now_down[usize::from(vk)] |= down;
+        if down {
+            held_bits |= bit;
+        }
         if down && !state.was_down[usize::from(vk)] {
             for (slot_bit, until_ms) in &mut state.until {
                 if *slot_bit == bit {
@@ -612,11 +616,21 @@ fn step_hold_pulses(
     for &(vk, _) in holds {
         state.was_down[usize::from(vk)] = now_down[usize::from(vk)];
     }
-    state
+    let pulsed_bits = state
         .until
         .iter()
         .filter(|(_, until_ms)| now_ms < *until_ms)
-        .fold(0, |acc, &(bit, _)| acc | bit)
+        .fold(0, |acc, &(bit, _)| acc | bit);
+    held_bits | pulsed_bits
+}
+
+fn hold_pulses() -> &'static Mutex<HoldPulses> {
+    static PULSES: OnceLock<Mutex<HoldPulses>> = OnceLock::new();
+    PULSES.get_or_init(Default::default)
+}
+
+pub(crate) fn clear_hold_pulses() {
+    *hold_pulses().lock().unwrap_or_else(|e| e.into_inner()) = HoldPulses::default();
 }
 
 pub(crate) fn poll_hold_pulses(holds: &[(u8, u32)], is_held: impl FnMut(u8) -> bool) -> u32 {
@@ -624,15 +638,11 @@ pub(crate) fn poll_hold_pulses(holds: &[(u8, u32)], is_held: impl FnMut(u8) -> b
         return 0;
     }
     static START: OnceLock<Instant> = OnceLock::new();
-    static PULSES: OnceLock<Mutex<HoldPulses>> = OnceLock::new();
     let now_ms = Instant::now()
         .duration_since(*START.get_or_init(Instant::now))
         .as_millis() as u64
         + 1;
-    let mut guard = PULSES
-        .get_or_init(Default::default)
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut guard = hold_pulses().lock().unwrap_or_else(|e| e.into_inner());
     step_hold_pulses(&mut guard, now_ms, holds, is_held)
 }
 
@@ -779,8 +789,10 @@ pub(super) fn sample() -> Option<PadState> {
     }
     let seat = crate::mousehook::vehicle_seat();
     let driving = seat == super::VehicleSeat::Driver;
+    let in_menu = crate::mousehook::is_menu_or_paused();
+    let map_active = crate::mousehook::is_map_active();
     let wheel_active = crate::mousehook::is_radial_wheel_active();
-    let wheel_key = if wheel_active || crate::mousehook::is_map_active() {
+    let wheel_key = if in_menu || wheel_active || map_active {
         clear_wheel();
         None
     } else {
@@ -831,9 +843,15 @@ pub(super) fn sample() -> Option<PadState> {
     if combo_rt > axes[1] {
         axes[1] = combo_rt;
     }
-    buttons |= poll_hold_pulses(&b.holds, |vk| !super::seat_claims_key(&b, seat, vk) && held(vk));
+    if in_menu || map_active {
+        clear_hold_pulses();
+    } else {
+        buttons |= poll_hold_pulses(&b.holds, |vk| !super::seat_claims_key(&b, seat, vk) && held(vk));
+    }
     if darner_gpu::lmb_melee_hip()
         && seat == super::VehicleSeat::None
+        && !in_menu
+        && !map_active
         && !wheel_active
         && held(1)
         && !held(2)
@@ -1018,9 +1036,22 @@ DpadDown = wheeldown",
         assert_eq!(step_hold_pulses(&mut st, 400, &holds, |_| false), RIGHT_SHOULDER);
         assert_eq!(step_hold_pulses(&mut st, 659, &holds, |_| false), RIGHT_SHOULDER);
         assert_eq!(step_hold_pulses(&mut st, 660, &holds, |_| false), 0);
-        // Holding continuously does not re-trigger once expired until released and pressed again.
+        // Holding continuously keeps the button asserted past HOLD_PULSE_MS until released.
         assert_eq!(step_hold_pulses(&mut st, 670, &holds, |vk| vk == b'U'), UP);
-        assert_eq!(step_hold_pulses(&mut st, 1220, &holds, |vk| vk == b'U'), 0);
+        assert_eq!(step_hold_pulses(&mut st, 1220, &holds, |vk| vk == b'U'), UP);
+        assert_eq!(step_hold_pulses(&mut st, 1230, &holds, |_| false), 0);
+        // Clearing resets active pulses and held tracking cleanly.
+        assert_eq!(step_hold_pulses(&mut st, 1240, &holds, |vk| vk == b'G'), RIGHT_SHOULDER);
+        st = HoldPulses::default();
+        assert_eq!(step_hold_pulses(&mut st, 1250, &holds, |_| false), 0);
+    }
+
+    #[test]
+    fn clear_hold_pulses_resets_shared_state() {
+        let holds = [(b'G', RIGHT_SHOULDER)];
+        assert_eq!(poll_hold_pulses(&holds, |vk| vk == b'G'), RIGHT_SHOULDER);
+        clear_hold_pulses();
+        assert_eq!(poll_hold_pulses(&holds, |_| false), 0);
     }
 
     #[test]
