@@ -2543,8 +2543,9 @@ pub(crate) fn nothing_new_with(
     if known {
         crate::faultbook::note(crate::faultbook::What::Known, first, last, 1);
     }
-    let known = known || owned(first, last);
-    if !known && !ahead_contains(ahead, first, last) {
+    // The submission's snapshot can already prove this range was asked.
+    // Query the ownership table only when that proof is missing.
+    if !known && !ahead_contains(ahead, first, last) && !owned(first, last) {
         return false;
     }
     let Some(taken) = first.checked_sub(base).and_then(|from| copied_at.get(from..last - base)) else {
@@ -6379,6 +6380,25 @@ mod parts_tests {
         // A page never written before: what was not named was never written.
         assert_eq!(j.note(9, 0b100, 9), 0);
         assert_eq!(j.parts_since(9, 5), 0b100);
+    }
+
+    #[test]
+    fn refresh_covered_by_the_snapshot_does_not_read_the_ownership_table() {
+        let _view = one_view_test();
+        // A page the test process has never mapped or written.
+        let start = 0x7700_0000_0000usize;
+        let page = start / PAGE;
+        let taken = [std::sync::atomic::AtomicU64::new(1)];
+        let owned = OWNED.write().unwrap_or_else(|e| e.into_inner());
+        let (done, result) = std::sync::mpsc::channel();
+        let check = std::thread::spawn(move || {
+            let clean = nothing_new_with(&[(page, page + 1)], start, start + PAGE, page, &taken, 0);
+            let _ = done.send(clean);
+        });
+        let clean = result.recv_timeout(std::time::Duration::from_secs(2));
+        drop(owned);
+        check.join().unwrap();
+        assert_eq!(clean, Ok(true));
     }
 
     #[test]
