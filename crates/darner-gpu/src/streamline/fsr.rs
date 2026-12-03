@@ -866,6 +866,7 @@ pub(crate) fn before_present(
     live.frame_id += 1;
     let frame_id = live.frame_id;
     let debug = debug_flags();
+    let reset_history = live.reset_history;
     let mut prepared = false;
     if let Some(inputs) = &fresh {
         let camera = inputs.camera;
@@ -889,7 +890,7 @@ pub(crate) fn before_present(
             jitter_offset: Floats { x: camera.jitter[0], y: camera.jitter[1] },
             motion_vector_scale: Floats { x: camera.motion_scale[0], y: camera.motion_scale[1] },
             frame_time_delta: inputs.frame_ms,
-            reset: camera.reset || (live.ml.is_some() && live.reset_history),
+            reset: camera.reset || reset_history,
             // As the title gives them to its upscaler (FidelityFX's terms).
             camera_near: camera.near,
             camera_far: camera.far,
@@ -958,8 +959,10 @@ pub(crate) fn before_present(
         once!(warn, code, "FSR 3 frame generation: the configuration failed");
     }
     let on = on && code == OK;
+    // Both providers receive PrepareV2. A present without interpolation
+    // breaks the history even if the swap chain keeps advancing frame IDs.
+    live.reset_history = !on;
     if live.ml.is_some() {
-        live.reset_history = !on;
         if on && live.first_present_count.is_none() && !live.reported_presents {
             // SAFETY: this is the live swap chain and presents are serialized.
             live.first_present_count = unsafe { swap_chain.GetLastPresentCount() }.ok();
@@ -968,7 +971,7 @@ pub(crate) fn before_present(
         }
     }
     if ON.swap(on, Relaxed) != on {
-        tracing::info!(on, frame_id, "FSR 3 frame generation switched");
+        tracing::info!(on, frame_id, reset_history = on && reset_history, "FSR 3 frame generation switched");
     }
     if on {
         PRESENTS_ON.fetch_add(1, Relaxed);
