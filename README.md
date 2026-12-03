@@ -1678,7 +1678,7 @@ For logs and tests:
 | `DARNER_VIEW_LIMIT` | a slot number | off (not set) | Developer tool for `darner translate`: translates shaders as for a GPU whose view heap is capped at that size. |
 | `DARNER_WARM_LIBRARY_THREADS` | 1 to 16 | 8 | With DARNER_WARM_SHARED=1 only: how many threads store built pipelines into the shared pipeline library. |
 | `DARNER_WARM_SECONDS` | a number of seconds | off (not set) | Developer tool for `darner translate --warm`: stops taking new shaders after that many seconds; what is done stays in the cache. |
-| `DARNER_WARM_SHARED` | 1 = on | off (not set) | `darner warm --used` stores what it builds in the pipeline library file and marks it done without the program's path, so other copies of the program can use it (benches). |
+| `DARNER_WARM_SHARED` | 1 = on | off (not set) | `darner warm --used` stores what it builds in the pipeline library file and marks it done without the program's path. Later warm-ups reuse those marks when D3D12 accepts the selected adapter's saved library. |
 | `DARNER_WARP` | 1 | not set | Developer tests run on Microsoft's software renderer (WARP) instead of the graphics card. |
 | `DARNER_WINDOWS_BUILD` | a Windows build number, e.g. 19045 | off: the real Windows build | For tests: pretends to be that Windows build, to try the Windows 10 path (the Direct3D 12 runtime check and download). Works only as a variable present when darner.exe starts. |
 | `DARNER_WINDOW_OFFSCREEN` | 1 = on | off (not set) | For background test runs: the game window is kept off every screen, with no taskbar button, and never takes focus. |

@@ -530,6 +530,11 @@ pub fn use_library(shaders: PathBuf) {
     crate::shader_cache::use_shader_cache(shaders);
 }
 
+/// Whether D3D12 accepted the selected adapter's saved pipeline library.
+pub fn has_saved_adapter_library() -> bool {
+    super::library::has_saved_adapter_cache()
+}
+
 /// Writes the library [`use_library`] filled.
 pub fn keep_library() {
     super::library::save(true);

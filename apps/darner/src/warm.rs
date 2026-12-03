@@ -204,13 +204,15 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     let done_file = dir.join("warm-done.txt");
     let bad_file = dir.join("warm-bad.txt");
     let listed = std::fs::read_to_string(&done_file).unwrap_or_default();
-    // A shared mark means "stored in the library": without the library's file it is not trusted.
-    let library_dir = library_folder(&dir, std::env::var_os("DARNER_LIBRARY_DIR"));
-    let library_there = !shared || library_dir.join(LIBRARY_FILE).is_file();
-    if !library_there {
-        println!("DARNER_WARM_SHARED: no {LIBRARY_FILE} in {}, earlier marks do not count", library_dir.display());
+    // Shared marks are only useful when D3D12 can open this adapter's saved library.
+    let mut done = done_names(&listed, &marks);
+    if shared && !done.is_empty() {
+        known::use_library(dir.with_file_name("shaders"));
+        if !known::has_saved_adapter_library() {
+            println!("DARNER_WARM_SHARED: no compatible saved library for {card}, earlier marks do not count");
+            done.clear();
+        }
     }
-    let done = if library_there { done_names(&listed, &marks) } else { HashSet::new() };
     // `--again` and `DARNER_WARM_BAD=0`: those that ended a process are tried again too.
     let listed_bad = if again || std::env::var_os("DARNER_WARM_BAD").is_some_and(|v| v == "0") {
         String::new()
@@ -368,19 +370,6 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
         }
     }
     Ok(())
-}
-
-/// The library's file in the pipelines folder (`pipeline/library.rs`).
-const LIBRARY_FILE: &str = "host-pipelines.bin";
-
-/// The folder that holds the library's file: `DARNER_LIBRARY_DIR` when it names one (a
-/// library shared by several cache folders, as proposed upstream in #1583), else the
-/// pipelines folder. The done marks stay in the pipelines folder either way.
-fn library_folder(pipelines: &Path, shared_dir: Option<std::ffi::OsString>) -> PathBuf {
-    match shared_dir {
-        Some(d) if !d.is_empty() => PathBuf::from(d),
-        _ => pipelines.to_path_buf(),
-    }
 }
 
 /// `DARNER_WARM_SHARED=1`: `warm --used` stores what it makes in the host pipeline library
@@ -729,16 +718,6 @@ mod tests {
         assert!(!super::used_list_has_pipelines(line, super::USED_LIST_MIN));
         assert!(!super::used_list_has_pipelines(&line.repeat(super::USED_LIST_MIN - 1), super::USED_LIST_MIN));
         assert!(super::used_list_has_pipelines(&line.repeat(super::USED_LIST_MIN), super::USED_LIST_MIN));
-    }
-
-    use std::path::Path;
-
-    #[test]
-    fn library_folder_follows_a_shared_folder_when_named() {
-        let here = Path::new("pipelines");
-        assert_eq!(library_folder(here, None), here);
-        assert_eq!(library_folder(here, Some("".into())), here);
-        assert_eq!(library_folder(here, Some("shared".into())), Path::new("shared"));
     }
 
     #[test]
