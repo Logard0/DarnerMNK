@@ -186,7 +186,8 @@ fn page_of(var: &str) -> &'static str {
         FRAMEGEN | "DARNER_MENU_FG_TYPE" | "DARNER_MOVIE_GATE" | MFG | FORCE_MFG => "framegen",
         "DARNER_ADVISOR" | "DARNER_FPS_LINE" | HUD_SIDE | "DARNER_FULLSCREEN" | "DARNER_HDR" => "display",
         v if v == "DARNER_PANEL" || v.starts_with("DARNER_PANEL_") => "stats",
-        "DARNER_CONTROLS" | "DARNER_MOUSE_CAPTURE" | "DARNER_MNK" | BINDS | "DARNER_VEHICLE_AUTO_CENTER"
+        "DARNER_CONTROLS" | "DARNER_MOUSE_CAPTURE" | "DARNER_MNK" | BINDS | "DARNER_LMB_MELEE"
+        | "DARNER_STEER_RAMP" | "DARNER_WHEEL_TOGGLE" | "DARNER_VEHICLE_AUTO_CENTER"
         | "DARNER_IME_ENGLISH" | "DARNER_KEY_STICK_MENU" => "controls",
         HOME_ROW | CACHE_ROW => "tools",
         _ => "advanced",
@@ -454,7 +455,7 @@ const ITEMS: &[Item] = &[
     // after that makes it CUSTOM.
     Item { var: PRESET, label: "PRESETS", values: &[("custom", "CUSTOM"), ("ultra", "ULTRA PERFORMANCE"), ("low", "LOW"), ("medium", "MEDIUM"), ("high", "HIGH"), ("veryhigh", "VERY HIGH"), ("max", "MAX (HIGHEST QUALITY)")], live: false },
     // Which rows are shown under it (`page_of`).
-    Item { var: PAGE, label: "PAGE", values: &[("picture", "PICTURE"), ("lighting", "LIGHTING"), ("memory", "MEMORY"), ("framegen", "FRAME GENERATION"), ("display", "DISPLAY AND INFO"), ("stats", "STATS PANEL"), ("controls", "CONTROLS"), ("tools", "TOOLS (SHADERS, SAVES, RESET)"), ("advanced", "ADVANCED (FOR TESTS)")], live: false },
+    Item { var: PAGE, label: "PAGE", values: &[("picture", "PICTURE"), ("controls", "CONTROLS"), ("lighting", "LIGHTING"), ("memory", "MEMORY"), ("framegen", "FRAME GENERATION"), ("display", "DISPLAY AND INFO"), ("stats", "STATS PANEL"), ("tools", "TOOLS (SHADERS, SAVES, RESET)"), ("advanced", "ADVANCED (FOR TESTS)")], live: false },
     // The size the game draws at: the Series X sizes, or in their place the Series S ones.
     Item { var: X_RES, label: "RESOLUTION", values: &[("1440", "2560X1440"), ("1080to1440", "1920X1080 TO 2560X1440"), ("4k", "3840X2160")], live: false },
     Item { var: S_RES, label: "RESOLUTION", values: &[("720", "1280X720 (THE GAME)"), ("626", "1113X626"), ("540", "960X540"), ("360", "640X360 (ARMS FLICKER)")], live: false },
@@ -494,8 +495,11 @@ const ITEMS: &[Item] = &[
     Item { var: "DARNER_CONTROLS", label: "CONTROLS", values: &[("", "AUTO"), ("keyboard", "KEYBOARD"), ("gamepad", "GAMEPAD"), ("dualsense", "DUALSENSE (NATIVE)")], live: false },
     Item { var: "DARNER_MOUSE_CAPTURE", label: "MOUSE CAPTURE", values: UNSET_ON, live: false },
     // Keys and sensitivity in bindings.ini in %LOCALAPPDATA%\darner (apps\darner\src\play.rs).
-    Item { var: "DARNER_MNK", label: "MOUSE AND KEYBOARD", values: UNSET_ON, live: false },
+    Item { var: "DARNER_MNK", label: "MOUSE AND KEYBOARD", values: &[("", "ON"), ("0", "OFF")], live: false },
     Item { var: BINDS, label: "KEY BINDINGS", values: &[("", "ENTER OPENS")], live: false },
+    Item { var: "DARNER_LMB_MELEE", label: "LMB MELEE (HIP)", values: &[("", "ON"), ("0", "OFF")], live: true },
+    Item { var: "DARNER_STEER_RAMP", label: "SMOOTH STEERING (CAR)", values: &[("", "ON"), ("0", "OFF")], live: true },
+    Item { var: "DARNER_WHEEL_TOGGLE", label: "WHEEL TOGGLE (TAB)", values: UNSET_ON, live: true },
     Item { var: "DARNER_VEHICLE_AUTO_CENTER", label: "VEHICLE AUTO-CENTER", values: UNSET_ON, live: true },
     Item { var: "DARNER_KEY_STICK_MENU", label: "MAP KEY SPEED", values: &[("0.25", "0.25"), ("0.4", "0.4"), ("", "0.5 (DEFAULT)"), ("0.75", "0.75"), ("1", "1 (FULL)")], live: true },
     Item { var: "DARNER_IME_ENGLISH", label: "ENGLISH KEYBOARD", values: UNSET_ON, live: false },
@@ -733,6 +737,21 @@ fn about_item(var: &str) -> [&'static str; 3] {
             "ANOTHER KEY OR MOUSE BUTTON ON ONE. NEEDS MOUSE AND",
             "KEYBOARD ON.",
         ],
+        "DARNER_LMB_MELEE" => [
+            "ON: ON FOOT WITHOUT RMB, LMB PRESSES RT + X (PUNCH).",
+            "HOLDING RMB (AIM) OR DRIVING KEEPS NORMAL LMB.",
+            "OFF: LMB SENDS RT ONLY.",
+        ],
+        "DARNER_STEER_RAMP" => [
+            "ON: A/D STEERING RAMPS SMOOTHLY WHILE DRIVING.",
+            "ON FOOT AND IN AIRCRAFT STAY INSTANT.",
+            "OFF: A/D JUMPS TO FULL STEERING AT ONCE.",
+        ],
+        "DARNER_WHEEL_TOGGLE" => [
+            "ON: PRESS TAB ONCE TO OPEN WEAPON WHEEL; TAB OR LMB",
+            "CLOSES IT. OFF: HOLD TAB WHILE THE WHEEL IS OPEN.",
+            "",
+        ],
         "DARNER_VEHICLE_AUTO_CENTER" => [
             "ON: THE GAME SWINGS THE CAMERA BACK BEHIND A VEHICLE",
             "YOU DRIVE. OFF: THE CAMERA STAYS WHERE YOU TURNED IT.",
@@ -963,18 +982,7 @@ const SAVE_NEXT: usize = 8;
 /// The line under MOUSE AND KEYBOARD that opens the list of key bindings ([`binds`]):
 /// a setting of one value, never saved.
 const BINDS: &str = "DARNER_MENU_KEY_BINDINGS";
-const BINDS_TITLE: &str = "KEY BINDINGS";
-const BINDS_HINT: &str = "ESC GOES BACK";
-const BINDS_HELP: &str = "UP/DOWN PICK  ENTER, THEN A KEY OR MOUSE BUTTON";
-const BINDS_BACK: &str = "BACK TO THE SETTINGS";
 const BINDS_OFF: &str = "TURN ON MOUSE AND KEYBOARD AND RESTART FIRST";
-/// A wait for a key ended because another program came in front ([`binds::Heard::Lost`]).
-const BINDS_LOST: &str = "NOT CHANGED: THE GAME WINDOW WAS NOT IN FRONT";
-const ABOUT_BINDS: [&str; 3] = [
-    "THE KEY OR MOUSE BUTTON PRESSED REPLACES THE LINE KEYS.",
-    "ESC CANCELS. LEFT/RIGHT CHANGES THE SENSITIVITY.",
-    "SAVED TO BINDINGS.INI AND USED AT ONCE.",
-];
 
 /// What the start a restart asks for does before the game.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1644,7 +1652,7 @@ fn render(view: &View, layout: &Layout) -> Option<Canvas> {
             }
             Row::Bind { label, value } => {
                 c.text(l.label_x as i32, y, label, face, name, shade);
-                let colour = if value == "NONE" { theme::MUTED } else { theme::CYAN };
+                let colour = if matches!(value.as_str(), "NONE" | "НЕТ") { theme::MUTED } else { theme::CYAN };
                 let value = c.fitted(value, face, right - l.value_x as i32);
                 c.text(l.value_x as i32, y, value, face, colour, shade);
             }
@@ -1867,7 +1875,7 @@ impl Menu {
 
     /// Visible key-binding rows in the current scroll window.
     fn bind_visible_rows(b: &binds::Binds) -> Vec<usize> {
-        let total = binds::ROWS.len() + 1;
+        let total = b.total_rows();
         let first = b.at.saturating_sub(ROWS / 2).min(total.saturating_sub(ROWS));
         (first..(first + ROWS).min(total)).collect()
     }
@@ -2000,18 +2008,67 @@ impl Menu {
     fn bind_view(&self, b: &binds::Binds) -> View {
         let visible = Self::bind_visible_rows(b);
         let picked = visible.iter().position(|row| *row == b.at);
+        let tab_rows = b.tab_rows();
+        let reset_row = 2 + tab_rows.len();
         let rows = visible
             .iter()
-            .map(|&row| match binds::ROWS.get(row) {
-                Some((name, label)) => {
-                    let value = b.value(name);
-                    Row::Bind { label, value: if value.is_empty() { "NONE".to_owned() } else { value } }
+            .map(|&row| match row {
+                0 => Row::Setting {
+                    label: b.tr("category_label"),
+                    value: b.tr(b.tab.key()).to_owned(),
+                    colour: theme::PINK,
+                    mark: "",
+                },
+                1 => Row::Setting {
+                    label: b.tr("language_label"),
+                    value: binds::catalog().lang_name(b.lang).to_owned(),
+                    colour: theme::CYAN,
+                    mark: "",
+                },
+                r if r < reset_row => {
+                    let spec = &binds::ROWS[tab_rows[r - 2]];
+                    let value = b.value(spec.name);
+                    Row::Bind {
+                        label: b.tr(spec.row_key),
+                        value: if value.is_empty() { b.tr("none").to_owned() } else { value },
+                    }
                 }
-                None => Row::Line { text: BINDS_BACK.to_owned(), colour: theme::PINK, strong: true },
+                r if r == reset_row => Row::Line {
+                    text: b.tr("reset").to_owned(),
+                    colour: theme::AMBER,
+                    strong: false,
+                },
+                _ => Row::Line {
+                    text: b.tr("back").to_owned(),
+                    colour: theme::PINK,
+                    strong: true,
+                },
             })
             .collect();
-        let note = if self.note.is_empty() { "* = CHANGED: APPLIES AT THE NEXT START UNLESS LIVE".to_owned() } else { self.note.clone() };
-        View { title: BINDS_TITLE, hint: BINDS_HINT, help: BINDS_HELP, lead: None, rows, picked, about: ABOUT_BINDS, about_colour: theme::CYAN, note }
+        let about0 = match b.at {
+            0 => b.tr("about.tab"),
+            1 => b.tr("about.lang"),
+            r if r < reset_row => b.tr(binds::ROWS[tab_rows[r - 2]].pad_key),
+            r if r == reset_row => b.tr("about.reset"),
+            _ => b.tr("about.back"),
+        };
+        let about = [about0, b.tr("about.line1"), b.tr("about.line2")];
+        let note = if self.note.is_empty() {
+            b.tr("note_live").to_owned()
+        } else {
+            self.note.clone()
+        };
+        View {
+            title: b.tr("title"),
+            hint: b.tr("hint"),
+            help: b.tr("help"),
+            lead: None,
+            rows,
+            picked,
+            about,
+            about_colour: theme::CYAN,
+            note,
+        }
     }
 
     /// While a binding waits for its key: the key or button pressed is written.
@@ -2020,15 +2077,35 @@ impl Menu {
         let vk = match b.heard() {
             binds::Heard::Key(vk) => vk,
             binds::Heard::Lost => {
-                self.note = BINDS_LOST.to_owned();
+                self.note = b.tr("lost").to_owned();
                 self.changed = true;
                 return;
             }
             binds::Heard::Nothing => return,
         };
-        let (name, label) = binds::ROWS[b.at];
-        let key = binds::name(vk);
-        self.note = if b.set(name, &key) { format!("{label}: {}", key.to_ascii_uppercase()) } else { "COULD NOT SAVE BINDINGS.INI".to_owned() };
+        let Some(spec) = b.spec_at(b.at) else { return };
+        let label = b.tr(spec.row_key);
+        let save_err = b.tr("save_err");
+        self.note = if vk == 0x2E {
+            let none_word = b.tr("none");
+            if b.set(spec.name, "") {
+                format!("{label}: {none_word}")
+            } else {
+                save_err.to_owned()
+            }
+        } else {
+            let key = binds::name(vk);
+            if b.append {
+                match b.add(spec.name, &key) {
+                    Some(v) => format!("{label}: {v}"),
+                    None => save_err.to_owned(),
+                }
+            } else if b.set(spec.name, &key) {
+                format!("{label}: {}", key.to_ascii_uppercase())
+            } else {
+                save_err.to_owned()
+            }
+        };
         self.note = self.note.chars().take(COLUMNS as usize).collect();
         self.changed = true;
     }
@@ -2195,6 +2272,9 @@ impl Menu {
             "DARNER_PANEL" => super::panel::shown().store(value == "1", Ordering::Relaxed),
             "DARNER_ADVISOR" => super::panel::advisor_shown().store(value == "1", Ordering::Relaxed),
             "DARNER_KEY_STICK_MENU" => crate::set_key_stick_menu(value),
+            "DARNER_LMB_MELEE" => crate::set_lmb_melee_hip(value != "0"),
+            "DARNER_STEER_RAMP" => crate::set_steer_ramp(value != "0"),
+            "DARNER_WHEEL_TOGGLE" => crate::set_wheel_toggle(value == "1"),
             SHARPEN => crate::sharpen::set(value),
             SHARPENER => crate::sharpen::set_sharpener(value),
             _ => {}
@@ -2601,6 +2681,46 @@ impl Menu {
         }
     }
 
+    /// Adjusts `Sensitivity` or `AimSensitivity` inside `KEY BINDINGS` and sets the status note.
+    fn adjust_bind_sensitivity(&mut self, which: &str, step: isize) {
+        let Some(b) = self.binds.as_mut() else { return };
+        let (title, val) = if which == binds::AIM_SENSITIVITY {
+            (b.tr("sens_aim"), b.aim_sensitivity(step))
+        } else {
+            (b.tr("sens_mouse"), b.sensitivity(step))
+        };
+        self.note = match val {
+            Some(v) => format!("{title}: {v}"),
+            None => b.tr("save_err").to_owned(),
+        };
+    }
+
+    /// Executes Enter / click / append on a row inside `KEY BINDINGS`.
+    fn activate_bind_row(&mut self, row: usize, append: bool) {
+        let Some(b) = self.binds.as_mut() else { return };
+        let tab_len = b.tab_rows().len();
+        let reset_row = 2 + tab_len;
+        let back_row = reset_row + 1;
+        if row == back_row {
+            self.binds = None;
+            self.note.clear();
+            return;
+        }
+        if row == reset_row {
+            self.note = if b.reset_defaults() {
+                b.tr("reset_ok")
+            } else {
+                b.tr("save_err")
+            }
+            .to_owned();
+        } else if let Some(spec) = b.spec_at(row) {
+            let label = b.tr(spec.row_key);
+            let prefix = b.tr(if append { "add_2nd_key" } else { "press_key" });
+            b.listen(append);
+            self.note = format!("{prefix}: {label}").chars().take(COLUMNS as usize).collect();
+        }
+    }
+
     /// Handles a Left-Click at optional box hit `hit`.
     fn handle_left_click(&mut self, hit: Option<BoxHit>) {
         if self.binds.as_ref().is_some_and(|b| b.waiting.is_some()) {
@@ -2622,19 +2742,21 @@ impl Menu {
             self.activate_pick(confirmed);
         } else if let Some(b) = self.binds.as_mut() {
             b.at = hit.row;
-            if hit.row == binds::ROWS.len() {
-                self.binds = None;
+            if hit.row == 0 {
+                b.step_tab(setting_step(&layout, hit.x));
                 self.note.clear();
-            } else if binds::ROWS.get(hit.row).is_some_and(|(name, _)| *name == binds::SENSITIVITY) {
+            } else if hit.row == 1 {
+                b.step_lang(setting_step(&layout, hit.x));
+                self.note.clear();
+            } else if let Some(spec) = b.spec_at(hit.row)
+                && matches!(spec.name, binds::SENSITIVITY | binds::AIM_SENSITIVITY)
+            {
                 // Left of the value: down. On it or right of it: up.
                 let step = if hit.x < layout.value_x { -1 } else { 1 };
-                self.note = match b.sensitivity(step) {
-                    Some(v) => format!("MOUSE SENSITIVITY: {v}"),
-                    None => "COULD NOT SAVE BINDINGS.INI".to_owned(),
-                };
-            } else if let Some((_, label)) = binds::ROWS.get(hit.row) {
-                b.listen();
-                self.note = format!("PRESS A KEY OR MOUSE BUTTON: {label}").chars().take(COLUMNS as usize).collect();
+                let name = spec.name;
+                self.adjust_bind_sensitivity(name, step);
+            } else {
+                self.activate_bind_row(hit.row, false);
             }
         } else if hit.row < ITEMS.len() {
             self.at = hit.row;
@@ -2685,7 +2807,7 @@ impl Menu {
                 let n = self.imports.len() + 1;
                 self.import_at = (self.import_at as isize + dir).rem_euclid(n as isize) as usize;
             } else if let Some(b) = self.binds.as_mut() {
-                let n = binds::ROWS.len() + 1;
+                let n = b.total_rows();
                 b.at = (b.at as isize + dir).rem_euclid(n as isize) as usize;
             } else {
                 self.at = self.step(dir);
@@ -2787,24 +2909,38 @@ impl Menu {
                 continue;
             }
             if let Some(b) = self.binds.as_mut() {
-                let n = binds::ROWS.len() + 1;
-                let sensitivity = binds::ROWS.get(b.at).is_some_and(|(name, _)| *name == binds::SENSITIVITY);
+                let n = b.total_rows();
+                let at = b.at;
+                let spec_name = b.spec_at(at).map(|s| s.name);
+                let is_sens = matches!(spec_name, Some(binds::SENSITIVITY | binds::AIM_SENSITIVITY));
                 if b.waiting.is_none() {
                     match vk {
-                        VK_UP => b.at = (b.at + n - 1) % n,
-                        VK_DOWN => b.at = (b.at + 1) % n,
-                        VK_RETURN if b.at == binds::ROWS.len() => self.binds = None,
-                        VK_LEFT | VK_RIGHT if sensitivity => {
-                            self.note = match b.sensitivity(if vk == VK_LEFT { -1 } else { 1 }) {
-                                Some(v) => format!("MOUSE SENSITIVITY: {v}"),
-                                None => "COULD NOT SAVE BINDINGS.INI".to_owned(),
-                            };
+                        VK_UP => b.at = (at + n - 1) % n,
+                        VK_DOWN => b.at = (at + 1) % n,
+                        VK_LEFT | VK_RIGHT if at == 0 => {
+                            b.step_tab(if vk == VK_LEFT { -1 } else { 1 });
+                            self.note.clear();
                         }
-                        VK_RETURN if !sensitivity => {
-                            let label = binds::ROWS[b.at].1;
-                            b.listen();
-                            self.note = format!("PRESS A KEY OR MOUSE BUTTON: {label}").chars().take(COLUMNS as usize).collect();
+                        VK_LEFT | VK_RIGHT if at == 1 => {
+                            b.step_lang(if vk == VK_LEFT { -1 } else { 1 });
+                            self.note.clear();
                         }
+                        VK_RETURN if at == 1 => {
+                            b.step_lang(1);
+                            self.note.clear();
+                        }
+                        VK_RETURN if at == 0 => {
+                            b.step_tab(1);
+                            self.note.clear();
+                        }
+                        VK_LEFT | VK_RIGHT if is_sens => {
+                            let step = if vk == VK_LEFT { -1 } else { 1 };
+                            if let Some(name) = spec_name {
+                                self.adjust_bind_sensitivity(name, step);
+                            }
+                        }
+                        VK_RIGHT if spec_name.is_some() => self.activate_bind_row(at, true),
+                        VK_RETURN if !is_sens => self.activate_bind_row(at, false),
                         _ => {}
                     }
                 }
@@ -2973,54 +3109,328 @@ mod binds {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 
     pub(super) const SENSITIVITY: &str = "Sensitivity";
-    /// The name in the file, and on the line.
-    pub(super) const ROWS: [(&str, &str); 21] = [
-        ("MoveUp", "MOVE FORWARD"),
-        ("MoveDown", "MOVE BACK"),
-        ("MoveLeft", "MOVE LEFT"),
-        ("MoveRight", "MOVE RIGHT"),
-        ("RT", "RT (SHOOT, ACCELERATE)"),
-        ("LT", "LT (AIM, BRAKE)"),
-        ("A", "A (CONFIRM)"),
-        ("B", "B (BACK)"),
-        ("X", "X"),
-        ("Y", "Y (CAR IN OR OUT)"),
-        ("LB", "LB"),
-        ("RB", "RB"),
-        ("LS", "LEFT STICK CLICK"),
-        ("RS", "RIGHT STICK CLICK"),
-        ("Menu", "MENU"),
-        ("View", "VIEW"),
-        ("DpadUp", "D-PAD UP"),
-        ("DpadDown", "D-PAD DOWN"),
-        ("DpadLeft", "D-PAD LEFT"),
-        ("DpadRight", "D-PAD RIGHT"),
-        (SENSITIVITY, "MOUSE SENSITIVITY"),
+    pub(super) const AIM_SENSITIVITY: &str = "AimSensitivity";
+    const SHIPPED_BINDINGS: &str = include_str!("../../../../bindings.ini");
+    const SHIPPED_LANG: &str = include_str!("binds_lang.toml");
+
+    pub(super) struct LangPack {
+        code: String,
+        name: String,
+        map: std::collections::HashMap<String, String>,
+    }
+
+    pub(super) struct Catalog {
+        langs: Vec<LangPack>,
+    }
+
+    fn unquote(raw: &str) -> String {
+        let s = raw.trim();
+        let Some(inner) = s.strip_prefix('"') else {
+            return s.split('#').next().unwrap_or("").trim().to_owned();
+        };
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(c) = chars.next() {
+            match c {
+                '"' => break,
+                '\\' => match chars.next() {
+                    Some('"') => out.push('"'),
+                    Some('\\') => out.push('\\'),
+                    Some('n') => out.push('\n'),
+                    Some(other) => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                    None => break,
+                },
+                _ => out.push(c),
+            }
+        }
+        out
+    }
+
+    pub(super) fn parse_lang_into(text: &str, langs: &mut Vec<LangPack>) {
+        let mut current: Option<usize> = None;
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            if let Some(code) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+                let code = code.trim().to_ascii_lowercase();
+                if code.is_empty() {
+                    continue;
+                }
+                let idx = match langs.iter().position(|p| p.code == code) {
+                    Some(i) => i,
+                    None => {
+                        let name = code.to_ascii_uppercase();
+                        langs.push(LangPack { code, name, map: std::collections::HashMap::new() });
+                        langs.len() - 1
+                    }
+                };
+                current = Some(idx);
+                continue;
+            }
+            let Some(idx) = current else { continue };
+            let Some((k, v)) = trimmed.split_once('=') else { continue };
+            let k = k.trim();
+            if k.is_empty() {
+                continue;
+            }
+            let v = unquote(v);
+            if k == "name" {
+                if !v.is_empty() {
+                    langs[idx].name = v;
+                }
+            } else {
+                langs[idx].map.insert(k.to_owned(), v);
+            }
+        }
+    }
+
+    fn load_catalog() -> Catalog {
+        let mut langs = Vec::new();
+        parse_lang_into(SHIPPED_LANG, &mut langs);
+        if !cfg!(test) {
+            let set = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
+            let extra = set("DARNER_HOME")
+                .map(|home| home.join("binds-lang.toml"))
+                .or_else(|| set("LOCALAPPDATA").map(|base| base.join("darner").join("binds-lang.toml")));
+            if let Some(path) = extra
+                && let Ok(text) = std::fs::read_to_string(path)
+            {
+                parse_lang_into(&text, &mut langs);
+            }
+        }
+        Catalog { langs }
+    }
+
+    pub(super) fn catalog() -> &'static Catalog {
+        static CATALOG: std::sync::OnceLock<Catalog> = std::sync::OnceLock::new();
+        CATALOG.get_or_init(load_catalog)
+    }
+
+    impl Catalog {
+        #[cfg(test)]
+        pub(super) fn from_packs(langs: Vec<LangPack>) -> Self {
+            Self { langs }
+        }
+
+        pub(super) fn len(&self) -> usize {
+            self.langs.len().max(1)
+        }
+
+        pub(super) fn index_from_env(&self) -> usize {
+            let wanted = std::env::var("DARNER_MENU_LANG").unwrap_or_default();
+            let wanted = wanted.trim();
+            if wanted.is_empty() {
+                return 0;
+            }
+            self.langs
+                .iter()
+                .position(|p| p.code.eq_ignore_ascii_case(wanted))
+                .unwrap_or(0)
+        }
+
+        pub(super) fn lang_name(&self, lang: usize) -> &str {
+            self.langs.get(lang).or_else(|| self.langs.first()).map_or("ENGLISH", |p| p.name.as_str())
+        }
+
+        pub(super) fn lang_code(&self, lang: usize) -> &str {
+            self.langs.get(lang).or_else(|| self.langs.first()).map_or("en", |p| p.code.as_str())
+        }
+
+        pub(super) fn tr(&self, lang: usize, key: &str) -> &str {
+            if let Some(val) = self.langs.get(lang).and_then(|p| p.map.get(key)) {
+                return val.as_str();
+            }
+            if let Some(val) = self.langs.first().and_then(|p| p.map.get(key)) {
+                return val.as_str();
+            }
+            ""
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum Tab {
+        OnFoot,
+        Combat,
+        Vehicles,
+        Aircraft,
+        Ui,
+        Camera,
+    }
+
+    impl Tab {
+        pub(super) const ALL: [Self; 6] = [
+            Self::OnFoot,
+            Self::Combat,
+            Self::Vehicles,
+            Self::Aircraft,
+            Self::Ui,
+            Self::Camera,
+        ];
+
+        pub(super) fn key(self) -> &'static str {
+            match self {
+                Self::OnFoot => "tab.on_foot",
+                Self::Combat => "tab.combat",
+                Self::Vehicles => "tab.vehicles",
+                Self::Aircraft => "tab.aircraft",
+                Self::Ui => "tab.ui",
+                Self::Camera => "tab.camera",
+            }
+        }
+    }
+
+    pub(super) struct RowSpec {
+        pub(super) name: &'static str,
+        pub(super) tab: Tab,
+        pub(super) row_key: &'static str,
+        pub(super) pad_key: &'static str,
+    }
+
+    const fn spec(name: &'static str, tab: Tab, row_key: &'static str, pad_key: &'static str) -> RowSpec {
+        RowSpec { name, tab, row_key, pad_key }
+    }
+
+    /// Every configurable row across the 6 category tabs (labels/hints live in `binds_lang.toml`).
+    pub(super) const ROWS: [RowSpec; 43] = [
+        // 1. On Foot (13)
+        spec("MoveUp", Tab::OnFoot, "row.MoveUp", "pad.MoveUp"),
+        spec("MoveDown", Tab::OnFoot, "row.MoveDown", "pad.MoveDown"),
+        spec("MoveLeft", Tab::OnFoot, "row.MoveLeft", "pad.MoveLeft"),
+        spec("MoveRight", Tab::OnFoot, "row.MoveRight", "pad.MoveRight"),
+        spec("LS", Tab::OnFoot, "row.LS", "pad.LS"),
+        spec("A", Tab::OnFoot, "row.A", "pad.A"),
+        spec("B", Tab::OnFoot, "row.B", "pad.B"),
+        spec("Y", Tab::OnFoot, "row.Y", "pad.Y"),
+        spec("RB", Tab::OnFoot, "row.RB", "pad.RB"),
+        spec("LB", Tab::OnFoot, "row.LB", "pad.LB"),
+        spec("RS", Tab::OnFoot, "row.RS", "pad.RS"),
+        spec("Focus", Tab::OnFoot, "row.Focus", "pad.Focus"),
+        spec("SwitchChar", Tab::OnFoot, "row.SwitchChar", "pad.SwitchChar"),
+        // 2. Combat & Aim (8)
+        spec("RT", Tab::Combat, "row.RT", "pad.RT"),
+        spec("LT", Tab::Combat, "row.LT", "pad.LT"),
+        spec("X", Tab::Combat, "row.X", "pad.X"),
+        spec("AimZoom", Tab::Combat, "row.AimZoom", "pad.AimZoom"),
+        spec("ScopeZoomIn", Tab::Combat, "row.ScopeZoomIn", "pad.ScopeZoomIn"),
+        spec("ScopeZoomOut", Tab::Combat, "row.ScopeZoomOut", "pad.ScopeZoomOut"),
+        spec("SwitchShoulder", Tab::Combat, "row.SwitchShoulder", "pad.SwitchShoulder"),
+        spec("QuickThrow", Tab::Combat, "row.QuickThrow", "pad.QuickThrow"),
+        // 3. Vehicles (6)
+        spec("CarHorn", Tab::Vehicles, "row.CarHorn", "pad.CarHorn"),
+        spec("CarHeadlights", Tab::Vehicles, "row.CarHeadlights", "pad.CarHeadlights"),
+        spec("FlipVehicle", Tab::Vehicles, "row.FlipVehicle", "pad.FlipVehicle"),
+        spec("VehicleMenu", Tab::Vehicles, "row.VehicleMenu", "pad.VehicleMenu"),
+        spec("DpadLeft", Tab::Vehicles, "row.DpadLeft", "pad.DpadLeft"),
+        spec("DpadRight", Tab::Vehicles, "row.DpadRight", "pad.DpadRight"),
+        // 4. Aircraft (3)
+        spec("AirRudderLeft", Tab::Aircraft, "row.AirRudderLeft", "pad.AirRudderLeft"),
+        spec("AirRudderRight", Tab::Aircraft, "row.AirRudderRight", "pad.AirRudderRight"),
+        spec("AirLandingGear", Tab::Aircraft, "row.AirLandingGear", "pad.AirLandingGear"),
+        // 5. UI & Menus (7)
+        spec("Menu", Tab::Ui, "row.Menu", "pad.Menu"),
+        spec("View", Tab::Ui, "row.View", "pad.View"),
+        spec("DpadUp", Tab::Ui, "row.DpadUp", "pad.DpadUp"),
+        spec("DpadDown", Tab::Ui, "row.DpadDown", "pad.DpadDown"),
+        spec("QuickApp", Tab::Ui, "row.QuickApp", "pad.QuickApp"),
+        spec("PartnerMenu", Tab::Ui, "row.PartnerMenu", "pad.PartnerMenu"),
+        spec("QuickNav", Tab::Ui, "row.QuickNav", "pad.QuickNav"),
+        // 6. Camera & Sensitivity (6)
+        spec(SENSITIVITY, Tab::Camera, "row.Sensitivity", "pad.Sensitivity"),
+        spec(AIM_SENSITIVITY, Tab::Camera, "row.AimSensitivity", "pad.AimSensitivity"),
+        spec("LookUp", Tab::Camera, "row.LookUp", "pad.LookUp"),
+        spec("LookDown", Tab::Camera, "row.LookDown", "pad.LookDown"),
+        spec("LookLeft", Tab::Camera, "row.LookLeft", "pad.LookLeft"),
+        spec("LookRight", Tab::Camera, "row.LookRight", "pad.LookRight"),
     ];
 
     pub(super) struct Binds {
         file: PathBuf,
         text: String,
         pub(super) at: usize,
+        pub(super) tab: Tab,
+        pub(super) lang: usize,
+        pub(super) append: bool,
         /// Waiting for a key: what was held when the wait began (it must be let go first).
         pub(super) waiting: Option<[bool; 256]>,
     }
 
     impl Binds {
-        /// The file the game was started with (DARNER_MNK_BINDINGS), if any.
+        /// The file the game was started with (DARNER_MNK_BINDINGS), else `DARNER_HOME\bindings.ini`
+        /// or `%LOCALAPPDATA%\darner\bindings.ini`.
         pub(super) fn open() -> Option<Binds> {
-            Self::read(PathBuf::from(std::env::var_os("DARNER_MNK_BINDINGS")?))
+            let set = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
+            let path = set("DARNER_MNK_BINDINGS")
+                .or_else(|| set("DARNER_HOME").map(|home| home.join("bindings.ini")))
+                .or_else(|| set("LOCALAPPDATA").map(|base| base.join("darner").join("bindings.ini")))?;
+            Self::read(path)
         }
 
         /// The bindings in `file`, if it reads.
         pub(super) fn read(file: PathBuf) -> Option<Binds> {
             let text = std::fs::read_to_string(&file).ok()?;
-            Some(Binds { file, text, at: 0, waiting: None })
+            Some(Binds {
+                file,
+                text,
+                at: 0,
+                tab: Tab::OnFoot,
+                lang: catalog().index_from_env(),
+                append: false,
+                waiting: None,
+            })
         }
 
         #[cfg(test)]
         pub(super) fn of(text: &str) -> Binds {
-            Binds { file: PathBuf::new(), text: text.to_owned(), at: 0, waiting: None }
+            Binds { file: PathBuf::new(), text: text.to_owned(), at: 0, tab: Tab::OnFoot, lang: 0, append: false, waiting: None }
+        }
+
+        pub(super) fn tr(&self, key: &str) -> &'static str {
+            catalog().tr(self.lang, key)
+        }
+
+        pub(super) fn tab_rows(&self) -> Vec<usize> {
+            ROWS.iter()
+                .enumerate()
+                .filter_map(|(i, spec)| (spec.tab == self.tab).then_some(i))
+                .collect()
+        }
+
+        pub(super) fn total_rows(&self) -> usize {
+            2 + self.tab_rows().len() + 2
+        }
+
+        pub(super) fn spec_at(&self, row: usize) -> Option<&'static RowSpec> {
+            let idx = row.checked_sub(2)?;
+            let rows = self.tab_rows();
+            rows.get(idx).map(|&i| &ROWS[i])
+        }
+
+        pub(super) fn step_tab(&mut self, dir: isize) {
+            let n = Tab::ALL.len() as isize;
+            let cur = Tab::ALL.iter().position(|&t| t == self.tab).unwrap_or(0) as isize;
+            self.tab = Tab::ALL[(cur + dir).rem_euclid(n) as usize];
+            self.at = 0;
+        }
+
+        pub(super) fn step_lang(&mut self, dir: isize) {
+            let n = catalog().len() as isize;
+            self.lang = (self.lang as isize + dir).rem_euclid(n) as usize;
+            let code = catalog().lang_code(self.lang);
+            // SAFETY: single UI thread writes a process env setting read by `Catalog::index_from_env`.
+            unsafe { std::env::set_var("DARNER_MENU_LANG", code) };
+            if !self.file.as_os_str().is_empty()
+                && let Some(path) = super::settings_file()
+                && let Ok(target) = super::followed(&path)
+            {
+                let old = std::fs::read_to_string(&target).unwrap_or_default();
+                let next = with(&old, "DARNER_MENU_LANG", code);
+                let _ = super::write_whole(&target, next.as_bytes());
+            }
         }
 
         /// What the file sets `name` to, upper case ("" if nothing).
@@ -3043,14 +3453,49 @@ mod binds {
             written
         }
 
-        /// The sensitivity a step up or down (0.015 each), written; the new value.
-        pub(super) fn sensitivity(&mut self, step: isize) -> Option<String> {
-            let now = self.value(SENSITIVITY).parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0).unwrap_or(0.135);
-            let next = format!("{:.3}", (now + 0.015 * step as f32).clamp(0.015, 1.5));
-            self.set(SENSITIVITY, &next).then_some(next)
+        /// Appends `key` as a comma-separated 2nd binding unless already present.
+        pub(super) fn add(&mut self, name: &str, key: &str) -> Option<String> {
+            let cur = self.text.lines().find_map(|l| setting(l, name)).map(str::trim).unwrap_or("");
+            let next = if cur.is_empty() {
+                key.to_owned()
+            } else if cur.split(',').any(|p| p.trim().eq_ignore_ascii_case(key)) {
+                cur.to_owned()
+            } else {
+                format!("{cur}, {key}")
+            };
+            self.set(name, &next).then(|| next.to_ascii_uppercase())
         }
 
-        pub(super) fn listen(&mut self) {
+        fn step_float(&mut self, name: &str, default: f32, delta: f32, min: f32, max: f32, decimals: usize) -> Option<String> {
+            let now = self.value(name).parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0).unwrap_or(default);
+            let next = format!("{:.decimals$}", (now + delta).clamp(min, max));
+            self.set(name, &next).then_some(next)
+        }
+
+        /// The sensitivity a step up or down (0.015 each), written; the new value.
+        pub(super) fn sensitivity(&mut self, step: isize) -> Option<String> {
+            self.step_float(SENSITIVITY, 0.135, 0.015 * step as f32, 0.015, 1.5, 3)
+        }
+
+        /// The aim sensitivity multiplier a step up or down (0.05 each), written; the new value.
+        pub(super) fn aim_sensitivity(&mut self, step: isize) -> Option<String> {
+            self.step_float(AIM_SENSITIVITY, 0.60, 0.05 * step as f32, 0.15, 1.50, 2)
+        }
+
+        /// Restores the shipped `bindings.ini` defaults and notifies the input module.
+        pub(super) fn reset_defaults(&mut self) -> bool {
+            let written = super::followed(&self.file)
+                .and_then(|file| super::write_whole(&file, SHIPPED_BINDINGS.as_bytes()))
+                .is_ok();
+            if written {
+                SHIPPED_BINDINGS.clone_into(&mut self.text);
+                crate::MNK_BINDINGS_CHANGED.fetch_add(1, Relaxed);
+            }
+            written
+        }
+
+        pub(super) fn listen(&mut self, append: bool) {
+            self.append = append;
             self.waiting = Some(held());
         }
 
@@ -3145,11 +3590,14 @@ mod binds {
             16 => "Shift".into(),
             17 => "Ctrl".into(),
             18 => "Alt".into(),
+            0x14 => "CapsLock".into(),
             32 => "Space".into(),
             37 => "Left".into(),
             38 => "Up".into(),
             39 => "Right".into(),
             40 => "Down".into(),
+            0xBC => "Comma".into(),
+            0xBE => "Period".into(),
             _ => format!("0x{vk:02X}"),
         }
     }
@@ -3720,27 +4168,62 @@ mod tests {
         assert_eq!((binds::name(b'W'), binds::name(1), binds::name(0xA2)), ("W".to_owned(), "Mouse1".to_owned(), "0xA2".to_owned()));
         let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), launched: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, failed_at: None, imports: Vec::new(), import_at: 0, picking: false, binds: Some(b), backbuffer: (0, 0), last_cursor: None, preset_pick: None };
         menu.started = menu.values.clone();
-        let mut fixed = [BINDS_TITLE, BINDS_HINT, BINDS_HELP, BINDS_BACK, BINDS_OFF, BINDS_LOST, "COULD NOT SAVE BINDINGS.INI", "MOUSE SENSITIVITY: 0.150"].map(str::to_owned).to_vec();
-        fixed.extend(binds::ROWS.iter().map(|(_, l)| format!("PRESS A KEY OR MOUSE BUTTON: {l}")));
-        let mut measure = Measure::new();
-        for at in 0..=binds::ROWS.len() {
-            menu.binds.as_mut().expect("shown").at = at;
-            let lines = menu.lines();
-            assert_eq!(lines.len(), 3 + ROWS + 1 + 3 + 2);
-            assert_eq!(&lines[lines.len() - 5..lines.len() - 2], ABOUT_BINDS);
-            assert!(lines.iter().any(|l| l.starts_with('>')));
-            fixed.extend(lines);
-            // The list fits its box at every scale, whichever line is picked.
-            let view = menu.view();
-            assert_eq!(view.picked.map(|i| menu.visible_layout().1[i]), Some(at));
-            for pct in SCALES {
-                assert_fits(&view, &Layout::new(pct), &mut measure);
+        let cat = binds::catalog();
+        assert!(cat.len() >= 2, "expected en and ru in binds_lang.toml");
+        let mut fixed = vec![BINDS_OFF.to_owned()];
+        for lang in 0..cat.len() {
+            for k in ["title", "hint", "help", "reset", "back", "lost", "save_err", "reset_ok"] {
+                fixed.push(cat.tr(lang, k).to_owned());
+            }
+            fixed.push(format!("{}: 0.150", cat.tr(lang, "sens_mouse")));
+            fixed.push(format!("{}: 0.65", cat.tr(lang, "sens_aim")));
+            for s in &binds::ROWS {
+                fixed.push(format!("{}: {}", cat.tr(lang, "press_key"), cat.tr(lang, s.row_key)));
+                fixed.push(format!("{}: {}", cat.tr(lang, "add_2nd_key"), cat.tr(lang, s.row_key)));
             }
         }
-        for line in fixed.iter().map(String::as_str).chain(ABOUT_BINDS) {
-            assert!(line.len() <= COLUMNS as usize, "{line}");
-            assert!(drawable(line), "{line}");
+        let mut measure = Measure::new();
+        for lang in 0..cat.len() {
+            for &tab in &binds::Tab::ALL {
+                let total = {
+                    let b = menu.binds.as_mut().expect("shown");
+                    b.lang = lang;
+                    b.tab = tab;
+                    b.total_rows()
+                };
+                assert!(total <= ROWS, "{tab:?} has {total} rows > {ROWS}");
+                for at in 0..total {
+                    menu.binds.as_mut().expect("shown").at = at;
+                    let lines = menu.lines();
+                    assert_eq!(lines.len(), 3 + ROWS + 1 + 3 + 2);
+                    assert!(lines.iter().any(|l| l.starts_with('>')));
+                    fixed.extend(lines);
+                    let view = menu.view();
+                    assert_eq!(view.picked.map(|i| menu.visible_layout().1[i]), Some(at));
+                    for pct in SCALES {
+                        assert_fits(&view, &Layout::new(pct), &mut measure);
+                    }
+                }
+            }
         }
+        for line in fixed {
+            assert!(line.chars().count() <= COLUMNS as usize, "{line}");
+            assert!(drawable(&line), "{line}");
+        }
+    }
+
+    #[test]
+    fn lang_catalog_merges_overrides_and_falls_back_to_english() {
+        let mut langs = Vec::new();
+        binds::parse_lang_into(include_str!("binds_lang.toml"), &mut langs);
+        let base = langs.len();
+        assert!(base >= 10, "expected standard languages in binds_lang.toml");
+        binds::parse_lang_into("[xx]\nname = \"TESTLANG\"\ntitle = \"TEST TITLE\"\n", &mut langs);
+        let cat = binds::Catalog::from_packs(langs);
+        assert_eq!(cat.len(), base + 1);
+        assert_eq!(cat.lang_name(base), "TESTLANG");
+        assert_eq!(cat.tr(base, "title"), "TEST TITLE");
+        assert_eq!(cat.tr(base, "row.MoveUp"), "MOVE FORWARD");
     }
 
     /// A wait for a key ends when another program comes in front, before any key is asked
@@ -4397,7 +4880,11 @@ mod tests {
 
     /// Whether Windows' text drawing has every character of `line` in the menu's faces.
     fn drawable(line: &str) -> bool {
-        line.chars().all(|c| c == ' ' || c.is_ascii_graphic())
+        line.chars().all(|c| {
+            c == ' '
+                || c.is_ascii_graphic()
+                || matches!(c, '\u{00C0}'..='\u{00FF}' | '\u{0100}'..='\u{017F}' | '\u{0400}'..='\u{04FF}')
+        })
     }
 
     /// Text widths, each measured once.

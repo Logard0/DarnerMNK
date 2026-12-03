@@ -74,12 +74,42 @@ const BUTTONS: &[(&str, u32)] = &[
     ("DpadLeft", LEFT),
     ("DpadRight", RIGHT),
 ];
-const AXES: [&str; 6] = ["LT", "RT", "MoveLeft", "MoveRight", "MoveDown", "MoveUp"];
+const AXES: [&str; 10] = [
+    "LT",
+    "RT",
+    "MoveLeft",
+    "MoveRight",
+    "MoveDown",
+    "MoveUp",
+    "LookLeft",
+    "LookRight",
+    "LookDown",
+    "LookUp",
+];
+/// Single-key shortcuts that assert multiple gamepad buttons and/or triggers at once:
+/// `(name, buttons_mask, left_trigger, right_trigger)`.
+const COMBOS: &[(&str, u32, bool, bool)] = &[
+    ("Focus", LEFT_STICK | RIGHT_STICK, false, false),
+    ("AimZoom", RIGHT_STICK, true, false),
+    ("ScopeZoomIn", UP, true, false),
+    ("ScopeZoomOut", DOWN, true, false),
+    ("SwitchShoulder", LEFT, true, false),
+    ("FlipVehicle", LEFT_STICK | X, false, false),
+];
+/// Single-tap shortcuts that hold a gamepad button for [`HOLD_PULSE_MS`].
+const HOLDS: &[(&str, u32)] = &[
+    ("QuickApp", UP),
+    ("QuickThrow", RIGHT_SHOULDER),
+    ("PartnerMenu", RIGHT),
+    ("VehicleMenu", LEFT),
+    ("QuickNav", DOWN),
+];
+const HOLD_PULSE_MS: u64 = 550;
 
 /// The mouse wheel as two pseudo virtual keys. Real keyboards have no VK 0x0E or 0x0F (both
 /// unassigned, above the mouse buttons 0x01-0x06), so they cannot collide with a key.
-const WHEEL_UP: u8 = 0x0E;
-const WHEEL_DOWN: u8 = 0x0F;
+pub(crate) const WHEEL_UP: u8 = 0x0E;
+pub(crate) const WHEEL_DOWN: u8 = 0x0F;
 /// One wheel notch, as `WM_MOUSEWHEEL` counts (`WHEEL_DELTA`).
 const WHEEL_DELTA: i32 = 120;
 /// A notch presses its pseudo key this long, then lets go for `WHEEL_GAP_MS`: a few polls of
@@ -159,10 +189,65 @@ pub(crate) fn wheel_scroll(hwnd: HWND, delta: i32) {
     }
 }
 
-struct Bindings {
-    buttons: Vec<(u8, u32)>,
-    axes: [Vec<u8>; 6],
-    sensitivity: f32,
+pub(crate) fn poll_wheel_key() -> Option<u8> {
+    static START: OnceLock<Instant> = OnceLock::new();
+    let ms = Instant::now()
+        .duration_since(*START.get_or_init(Instant::now))
+        .as_millis() as u64;
+    wheel().poll(ms)
+}
+
+pub(crate) fn clear_wheel() {
+    *wheel() = Wheel::default();
+}
+
+pub(crate) struct Bindings {
+    pub(crate) buttons: Vec<(u8, u32)>,
+    pub(crate) combos: Vec<(u8, u32, bool, bool)>,
+    pub(crate) switch_char: Vec<u8>,
+    pub(crate) car_horn: Vec<u8>,
+    pub(crate) car_headlights: Vec<u8>,
+    pub(crate) air_rudder_left: Vec<u8>,
+    pub(crate) air_rudder_right: Vec<u8>,
+    pub(crate) air_landing_gear: Vec<u8>,
+    pub(crate) holds: Vec<(u8, u32)>,
+    pub(crate) axes: [Vec<u8>; 10],
+    rebound_mask: [bool; 256],
+    pub(crate) sensitivity: f32,
+    pub(crate) aim_sensitivity: f32,
+}
+
+fn mark_rebound(mask: &mut [bool; 256], vk: u8) {
+    mask[usize::from(vk)] = true;
+    match vk {
+        0x10 => {
+            mask[0xA0] = true;
+            mask[0xA1] = true;
+        }
+        0x11 => {
+            mask[0xA2] = true;
+            mask[0xA3] = true;
+        }
+        0x12 => {
+            mask[0xA4] = true;
+            mask[0xA5] = true;
+        }
+        _ => {}
+    }
+}
+
+impl Bindings {
+    pub(crate) fn is_rebound(&self, vk: u8) -> bool {
+        self.rebound_mask[usize::from(vk)]
+    }
+
+    pub(crate) fn native_sensitivity_scale(&self) -> f32 {
+        (self.sensitivity / 0.135).clamp(0.1, 12.0)
+    }
+
+    pub(crate) fn aim_sensitivity_scale(&self) -> f32 {
+        self.aim_sensitivity.clamp(0.15, 1.50)
+    }
 }
 
 fn key(name: &str) -> Option<u8> {
@@ -189,12 +274,15 @@ fn key(name: &str) -> Option<u8> {
         "SHIFT" => 16,
         "CTRL" => 17,
         "ALT" => 18,
+        "CAPSLOCK" => 0x14,
         "ESC" => 27,
         "SPACE" => 32,
         "LEFT" => 37,
         "UP" => 38,
         "RIGHT" => 39,
         "DOWN" => 40,
+        "COMMA" => 0xBC,
+        "PERIOD" => 0xBE,
         _ => return None,
     })
 }
@@ -202,9 +290,21 @@ fn key(name: &str) -> Option<u8> {
 fn parse(file: &str) -> Result<Bindings, String> {
     let mut b = Bindings {
         buttons: Vec::new(),
+        combos: Vec::new(),
+        switch_char: Vec::new(),
+        car_horn: Vec::new(),
+        car_headlights: Vec::new(),
+        air_rudder_left: Vec::new(),
+        air_rudder_right: Vec::new(),
+        air_landing_gear: Vec::new(),
+        holds: Vec::new(),
         axes: Default::default(),
+        rebound_mask: [false; 256],
         sensitivity: 0.045,
+        aim_sensitivity: 0.60,
     };
+    let (mut has_horn, mut has_lights, mut has_rudder_l, mut has_rudder_r, mut has_gear) =
+        (false, false, false, false, false);
     for (i, line) in file.lines().enumerate() {
         let line = line.split('#').next().unwrap_or("").trim();
         if line.is_empty() {
@@ -222,32 +322,149 @@ fn parse(file: &str) -> Result<Bindings, String> {
                 .ok_or_else(err)?;
             continue;
         }
-        let keys = input
-            .split(',')
-            .map(|k| key(k).ok_or_else(err))
-            .collect::<Result<Vec<_>, _>>()?;
+        if out.eq_ignore_ascii_case("AimSensitivity") {
+            b.aim_sensitivity = input
+                .trim()
+                .parse::<f32>()
+                .ok()
+                .filter(|s| s.is_finite() && *s > 0.0)
+                .ok_or_else(err)?;
+            continue;
+        }
+        let keys = if input.trim().is_empty() {
+            Vec::new()
+        } else {
+            input
+                .split(',')
+                .map(|k| key(k).ok_or_else(err))
+                .collect::<Result<Vec<_>, _>>()?
+        };
         if let Some((_, bit)) = BUTTONS
             .iter()
             .find(|(name, _)| name.eq_ignore_ascii_case(out))
         {
+            for &k in &keys {
+                mark_rebound(&mut b.rebound_mask, k);
+            }
             b.buttons.extend(keys.into_iter().map(|k| (k, *bit)));
+        } else if out.eq_ignore_ascii_case("SwitchChar") {
+            for &k in &keys {
+                mark_rebound(&mut b.rebound_mask, k);
+            }
+            b.switch_char.extend(keys);
+        } else if out.eq_ignore_ascii_case("CarHorn") {
+            has_horn = true;
+            for &k in &keys {
+                mark_rebound(&mut b.rebound_mask, k);
+            }
+            b.car_horn.extend(keys);
+        } else if out.eq_ignore_ascii_case("CarHeadlights") {
+            has_lights = true;
+            for &k in &keys {
+                mark_rebound(&mut b.rebound_mask, k);
+            }
+            b.car_headlights.extend(keys);
+        } else if out.eq_ignore_ascii_case("AirRudderLeft") {
+            has_rudder_l = true;
+            for &k in &keys {
+                mark_rebound(&mut b.rebound_mask, k);
+            }
+            b.air_rudder_left.extend(keys);
+        } else if out.eq_ignore_ascii_case("AirRudderRight") {
+            has_rudder_r = true;
+            for &k in &keys {
+                mark_rebound(&mut b.rebound_mask, k);
+            }
+            b.air_rudder_right.extend(keys);
+        } else if out.eq_ignore_ascii_case("AirLandingGear") {
+            has_gear = true;
+            for &k in &keys {
+                mark_rebound(&mut b.rebound_mask, k);
+            }
+            b.air_landing_gear.extend(keys);
+        } else if let Some(&(_, bit, lt, rt)) = COMBOS
+            .iter()
+            .find(|(name, _, _, _)| name.eq_ignore_ascii_case(out))
+        {
+            for &k in &keys {
+                mark_rebound(&mut b.rebound_mask, k);
+            }
+            b.combos.extend(keys.into_iter().map(|k| (k, bit, lt, rt)));
+        } else if let Some(&(_, bit)) = HOLDS
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(out))
+        {
+            for &k in &keys {
+                mark_rebound(&mut b.rebound_mask, k);
+            }
+            b.holds.extend(keys.into_iter().map(|k| (k, bit)));
         } else {
             let index = AXES
                 .iter()
                 .position(|s| s.eq_ignore_ascii_case(out))
                 .ok_or_else(err)?;
+            for &k in &keys {
+                mark_rebound(&mut b.rebound_mask, k);
+            }
             b.axes[index].extend(keys);
         }
+    }
+    if !has_horn {
+        b.car_horn.push(b'E');
+    }
+    if !has_lights {
+        b.car_headlights.push(b'H');
+    }
+    if !has_rudder_l {
+        b.air_rudder_left.push(b'Q');
+    }
+    if !has_rudder_r {
+        b.air_rudder_right.push(b'E');
+    }
+    if !has_gear {
+        b.air_landing_gear.push(b'G');
     }
     Ok(b)
 }
 
+#[cfg(all(test, windows))]
+pub(crate) fn parse_for_test(file: &str) -> Bindings {
+    parse(file).expect("valid test bindings")
+}
+
+const SHIPPED_BINDINGS: &str = include_str!("../../../../bindings.ini");
+
+fn default_bindings_path() -> Option<std::path::PathBuf> {
+    if cfg!(test) || std::env::var_os("DARNER_MNK").is_some_and(|v| v == "0") {
+        return None;
+    }
+    let dir = std::env::var_os("DARNER_HOME")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("LOCALAPPDATA")
+                .filter(|v| !v.is_empty())
+                .map(|local| std::path::PathBuf::from(local).join("darner"))
+        })?;
+    let file = dir.join("bindings.ini");
+    if !file.exists() {
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::write(&file, SHIPPED_BINDINGS);
+    }
+    Some(file)
+}
+
 fn load() -> Option<Bindings> {
-    let file = std::env::var_os("DARNER_MNK_BINDINGS")?;
-    match std::fs::read_to_string(file)
-        .map_err(|e| e.to_string())
-        .and_then(|s| parse(&s))
-    {
+    let text = if let Some(file) = std::env::var_os("DARNER_MNK_BINDINGS") {
+        std::fs::read_to_string(file).map_err(|e| e.to_string())
+    } else if let Some(file) = default_bindings_path() {
+        std::fs::read_to_string(file).or_else(|_| Ok(SHIPPED_BINDINGS.to_owned()))
+    } else if !cfg!(test) && std::env::var_os("DARNER_MNK").is_none_or(|v| v != "0") {
+        Ok(SHIPPED_BINDINGS.to_owned())
+    } else {
+        return None;
+    };
+    match text.and_then(|s| parse(&s)) {
         Ok(b) => Some(b),
         Err(e) => {
             eprintln!("Mouse and keyboard disabled: {e}");
@@ -282,13 +499,17 @@ fn bound_controls(b: &Bindings) -> Vec<(PadControl, Vec<u8>)> {
         (RIGHT, PadControl::Right),
     ];
     // In `AXES`' order.
-    const AXIS_CONTROLS: [PadControl; 6] = [
+    const AXIS_CONTROLS: [PadControl; 10] = [
         PadControl::LeftTrigger,
         PadControl::RightTrigger,
         PadControl::LeftStickLeft,
         PadControl::LeftStickRight,
         PadControl::LeftStickDown,
         PadControl::LeftStickUp,
+        PadControl::RightStickLeft,
+        PadControl::RightStickRight,
+        PadControl::RightStickDown,
+        PadControl::RightStickUp,
     ];
     let buttons = BUTTON_CONTROLS.iter().map(|&(bit, control)| {
         let keys = b.buttons.iter().filter(|&&(_, on)| on == bit).map(|&(key, _)| key);
@@ -326,20 +547,75 @@ fn refresh<B>(state: &mut (u32, Option<Option<Arc<B>>>), changed: u32, load: imp
     state.1.clone().flatten()
 }
 
-/// The keys `bindings.ini` binds to gamepad buttons, as (virtual key, button), for the
-/// native mouse path's stand-in pad (`gameinput::fallback_for_seat`); `None` while mouse
-/// and keyboard is off or the file does not read. That path used only its own table, so
-/// the shipped `Y = F` (get in a vehicle) did nothing: F was the left stick's click there
-/// and the Y key the Y button (user report, v2026.11.30.01).
-pub(crate) fn bound_buttons() -> Option<Vec<(u8, u32)>> {
-    config().map(|b| b.buttons.clone())
+/// Zero-allocation shared snapshot of the active `bindings.ini` configuration for the
+/// 8 ms polling hot path (`gameinput::fallback_for_seat` and `gameinput::mouse_sensitivity`).
+pub(crate) fn snapshot() -> Option<Arc<Bindings>> {
+    config()
 }
 
-/// The keys `bindings.ini` binds to the triggers and the left stick, in `AXES`' order (LT, RT,
-/// MoveLeft, MoveRight, MoveDown, MoveUp), for the native mouse path with
-/// `DARNER_BINDINGS_ONLY=1`; `None` while mouse and keyboard is off.
-pub(crate) fn bound_axes() -> Option<[Vec<u8>; 6]> {
-    config().map(|b| b.axes.clone())
+struct HoldPulses {
+    was_down: [bool; 256],
+    until: [(u32, u64); 5],
+}
+
+impl Default for HoldPulses {
+    fn default() -> Self {
+        Self {
+            was_down: [false; 256],
+            until: [
+                (RIGHT_SHOULDER, 0),
+                (RIGHT, 0),
+                (LEFT, 0),
+                (DOWN, 0),
+                (UP, 0),
+            ],
+        }
+    }
+}
+
+fn step_hold_pulses(
+    state: &mut HoldPulses,
+    now_ms: u64,
+    holds: &[(u8, u32)],
+    mut is_held: impl FnMut(u8) -> bool,
+) -> u32 {
+    let mut now_down = [false; 256];
+    for &(vk, bit) in holds {
+        let down = is_held(vk);
+        now_down[usize::from(vk)] |= down;
+        if down && !state.was_down[usize::from(vk)] {
+            for (slot_bit, until_ms) in &mut state.until {
+                if *slot_bit == bit {
+                    *until_ms = now_ms.saturating_add(HOLD_PULSE_MS);
+                }
+            }
+        }
+    }
+    for &(vk, _) in holds {
+        state.was_down[usize::from(vk)] = now_down[usize::from(vk)];
+    }
+    state
+        .until
+        .iter()
+        .filter(|(_, until_ms)| now_ms < *until_ms)
+        .fold(0, |acc, &(bit, _)| acc | bit)
+}
+
+pub(crate) fn poll_hold_pulses(holds: &[(u8, u32)], is_held: impl FnMut(u8) -> bool) -> u32 {
+    if holds.is_empty() {
+        return 0;
+    }
+    static START: OnceLock<Instant> = OnceLock::new();
+    static PULSES: OnceLock<Mutex<HoldPulses>> = OnceLock::new();
+    let now_ms = Instant::now()
+        .duration_since(*START.get_or_init(Instant::now))
+        .as_millis() as u64
+        + 1;
+    let mut guard = PULSES
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    step_hold_pulses(&mut guard, now_ms, holds, is_held)
 }
 
 pub(crate) fn enabled() -> bool {
@@ -474,12 +750,16 @@ pub(super) fn sample() -> Option<PadState> {
             [0, 0]
         };
         m.centered = displacement.is_some();
-        m.update_look(delta, now, elapsed, b.sensitivity);
+        // SAFETY: queries async RMB state for ADS sensitivity scaling.
+        let look_sens = if (unsafe { GetAsyncKeyState(2) } < 0) || latched(2) {
+            b.sensitivity * b.aim_sensitivity.clamp(0.15, 1.50)
+        } else {
+            b.sensitivity
+        };
+        m.update_look(delta, now, elapsed, look_sens);
         m.last = Some(now);
     }
-    static START: OnceLock<Instant> = OnceLock::new();
-    let ms = now.duration_since(*START.get_or_init(|| now)).as_millis() as u64;
-    let wheel_key = wheel().poll(ms);
+    let wheel_key = poll_wheel_key();
     // Mouse buttons: the message pump's own record of them, beside the
     // asynchronous read. The poll runs on a worker that reads no messages,
     // so a queue-based read there proves nothing; the pump runs on the
@@ -504,22 +784,45 @@ pub(super) fn sample() -> Option<PadState> {
             if is_mouse_button(vk) { down || latched(vk) } else { down }
         }
     };
-    let axes = b
+    let mut axes = b
         .axes
         .each_ref()
         .map(|keys| u8::from(keys.iter().copied().any(held)) as f32);
+    let mut buttons = b
+        .buttons
+        .iter()
+        .filter(|(vk, _)| held(*vk))
+        .fold(0, |v, (_, bit)| v | bit);
+    let aim_held = held(2) || axes[0] > 0.0;
+    for &(vk, bit, lt, rt) in &b.combos {
+        if matches!(vk, WHEEL_UP | WHEEL_DOWN) && lt && !aim_held {
+            continue;
+        }
+        if held(vk) {
+            buttons |= bit;
+            if lt {
+                axes[0] = 1.0;
+            }
+            if rt {
+                axes[1] = 1.0;
+            }
+        }
+    }
+    if b.switch_char.iter().copied().any(held) {
+        buttons |= RIGHT | RIGHT_SHOULDER;
+    }
+    buttons |= poll_hold_pulses(&b.holds, held);
+    if darner_gpu::lmb_melee_hip() && held(1) && !held(2) {
+        buttons |= X;
+    }
     Some(PadState {
-        buttons: b
-            .buttons
-            .iter()
-            .filter(|(vk, _)| held(*vk))
-            .fold(0, |v, (_, bit)| v | bit),
+        buttons,
         left_trigger: axes[0],
         right_trigger: axes[1],
         left_x: axes[3] - axes[2],
         left_y: axes[5] - axes[4],
-        right_x: m.stick[0],
-        right_y: m.stick[1],
+        right_x: if m.stick[0] != 0.0 { m.stick[0] } else { axes[7] - axes[6] },
+        right_y: if m.stick[1] != 0.0 { m.stick[1] } else { axes[9] - axes[8] },
     })
 }
 
@@ -535,7 +838,7 @@ mod tests {
         assert_eq!(of(PadControl::RightTrigger), Some(vec![1]));
         assert_eq!(of(PadControl::LeftStickUp), Some(vec![b'W']));
         assert_eq!(of(PadControl::B), Some(vec![]));
-        assert_eq!(of(PadControl::RightStickUp), None, "the mouse");
+        assert_eq!(of(PadControl::RightStickUp), Some(vec![]));
     }
     #[test]
     fn continuous_motion_and_release() {
@@ -628,5 +931,62 @@ DpadDown = wheeldown",
         let mut w = Wheel::default();
         w.scroll(120 * 100);
         assert_eq!(w.queue.len(), WHEEL_QUEUE_MAX);
+    }
+
+    #[test]
+    fn combo_bindings_and_empty_lines_parse() {
+        let b = parse(
+            "AimSensitivity = 0.75\nDpadLeft = Left, Comma\nDpadRight = Right, Period\nFocus = CapsLock\nSwitchChar = Alt\nAimZoom = Z\nScopeZoomIn = WheelUp\nScopeZoomOut = WheelDown\nQuickApp = U\nQuickThrow = G\n",
+        )
+        .unwrap();
+        assert!((b.aim_sensitivity - 0.75).abs() < 1e-6);
+        assert!(b.buttons.contains(&(0xBC, LEFT)));
+        assert!(b.buttons.contains(&(0xBE, RIGHT)));
+        assert_eq!(b.switch_char, vec![18]);
+        assert_eq!(
+            b.combos,
+            vec![
+                (0x14, LEFT_STICK | RIGHT_STICK, false, false),
+                (b'Z', RIGHT_STICK, true, false),
+                (WHEEL_UP, UP, true, false),
+                (WHEEL_DOWN, DOWN, true, false),
+            ]
+        );
+        assert_eq!(b.holds, vec![(b'U', UP), (b'G', RIGHT_SHOULDER)]);
+        assert!(b.is_rebound(0xA4));
+        assert!(b.is_rebound(0xA5));
+        assert!(b.is_rebound(b'G'));
+        assert!(b.is_rebound(b'U'));
+        assert!(!b.is_rebound(b'Q'));
+        // Default context keys when omitted from file:
+        assert_eq!(b.car_horn, vec![b'E']);
+        assert_eq!(b.car_headlights, vec![b'H']);
+        assert_eq!(b.air_rudder_left, vec![b'Q']);
+        assert_eq!(b.air_rudder_right, vec![b'E']);
+        assert_eq!(b.air_landing_gear, vec![b'G']);
+
+        let custom = parse(
+            "CarHorn = K\nCarHeadlights =\nAirRudderLeft = Z\nAirRudderRight = C\nAirLandingGear = L\n",
+        )
+        .unwrap();
+        assert_eq!(custom.car_horn, vec![b'K']);
+        assert!(custom.car_headlights.is_empty());
+        assert_eq!(custom.air_rudder_left, vec![b'Z']);
+        assert_eq!(custom.air_rudder_right, vec![b'C']);
+        assert_eq!(custom.air_landing_gear, vec![b'L']);
+    }
+
+    #[test]
+    fn hold_pulses_trigger_on_rising_edge_and_expire() {
+        let mut st = HoldPulses::default();
+        let holds = [(b'G', RIGHT_SHOULDER), (b'U', UP)];
+        assert_eq!(step_hold_pulses(&mut st, 100, &holds, |_| false), 0);
+        assert_eq!(step_hold_pulses(&mut st, 110, &holds, |vk| vk == b'G'), RIGHT_SHOULDER);
+        assert_eq!(step_hold_pulses(&mut st, 400, &holds, |_| false), RIGHT_SHOULDER);
+        assert_eq!(step_hold_pulses(&mut st, 659, &holds, |_| false), RIGHT_SHOULDER);
+        assert_eq!(step_hold_pulses(&mut st, 660, &holds, |_| false), 0);
+        // Holding continuously does not re-trigger once expired until released and pressed again.
+        assert_eq!(step_hold_pulses(&mut st, 670, &holds, |vk| vk == b'U'), UP);
+        assert_eq!(step_hold_pulses(&mut st, 1220, &holds, |vk| vk == b'U'), 0);
     }
 }

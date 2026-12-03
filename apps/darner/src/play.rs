@@ -905,6 +905,9 @@ fn players_own(key: &str) -> bool {
         "DARNER_FULLSCREEN",
         "DARNER_CONTROLS",
         "DARNER_NATIVE_MOUSE",
+        "DARNER_LMB_MELEE",
+        "DARNER_STEER_RAMP",
+        "DARNER_WHEEL_TOGGLE",
         "DARNER_VEHICLE_AUTO_CENTER",
         "DARNER_IME_ENGLISH",
         "DARNER_PROMPTS",
@@ -2158,7 +2161,7 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     // Mouse and keyboard (F1, MOUSE AND KEYBOARD; ItsMK1/VIctory-MnK-patches, GPL-3.0): the
     // bindings in `bindings.ini` here, written with the defaults the first time; a
     // DARNER_MNK_BINDINGS already set (--set) names another file.
-    if s.get("DARNER_MNK").is_some_and(|v| v == "1") && !s.contains_key("DARNER_MNK_BINDINGS") {
+    if s.get("DARNER_MNK").is_none_or(|v| v != "0") && !s.contains_key("DARNER_MNK_BINDINGS") {
         let file = home.join("bindings.ini");
         let _ = default_bindings(&file);
         if file.is_file() {
