@@ -2580,7 +2580,8 @@ fn read_source(request: &Request) -> Result<Held, HRESULT> {
         let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
         return Ok(Held::Borrowed(bytes));
     }
-    let mut bytes = Scratch::zeroed(size);
+    let mut bytes = Scratch::for_read(size);
+    // The decoder only sees this buffer if the entire requested range was read.
     read_into_owned(request, &mut bytes.bytes)?;
     Ok(Held::Scratch(bytes))
 }
@@ -2606,9 +2607,10 @@ impl std::ops::Deref for Held {
 /// write to scattered pages were each `vec![0; size]`: a new allocation of
 /// the size of the read, which for megabytes Windows takes as fresh pages and
 /// gives back at the end, so that every request faulted in all its pages
-/// again. A buffer kept is already in the working set. It is zeroed again
-/// before it is used, as `vec![0; size]` was, so what a request sees is the
-/// same. Per thread, at most `SPARE_COUNT` buffers of at most `SPARE_MAX`
+/// again. A buffer kept is already in the working set. Recycled file-source
+/// bytes are overwritten by a complete read; buffers for decoders and
+/// scattered destinations are still zeroed. Per thread, at most `SPARE_COUNT`
+/// buffers of at most `SPARE_MAX`
 /// bytes; larger reads allocate as before and keep nothing (the budget is below).
 struct Scratch {
     bytes: Vec<u8>,
@@ -2625,8 +2627,7 @@ const SPARE_MAX: usize = 32 << 20;
 /// memory left for; reuse past a few hundred megabytes between them saves
 /// little (a request's buffer is faulted in again, as every buffer was before
 /// the spare ones). A buffer that does not fit is freed at the end of its
-/// request, as a larger read's is. What a request sees is the same: a buffer
-/// is zeroed before it is used either way.
+/// request, as a larger read's is.
 fn spare_budget() -> u64 {
     static MB: OnceLock<u64> = OnceLock::new();
     *MB.get_or_init(|| {
@@ -2693,6 +2694,15 @@ fn buffers_on() -> bool {
 impl Scratch {
     /// `len` zero bytes.
     fn zeroed(len: usize) -> Scratch {
+        Self::take(len, true)
+    }
+
+    /// An initialised buffer whose contents are replaced by a full file read.
+    fn for_read(len: usize) -> Scratch {
+        Self::take(len, false)
+    }
+
+    fn take(len: usize, clear: bool) -> Scratch {
         if !buffers_on() || len > SPARE_MAX {
             return Scratch { bytes: vec![0; len], keep: false };
         }
@@ -2704,13 +2714,13 @@ impl Scratch {
         if let Some(bytes) = &spare {
             scratch_left(&KEPT, bytes.capacity() as u64);
         }
-        let mut bytes = if let Some(mut bytes) = spare {
-            bytes.clear();
-            bytes
-        } else {
+        let mut bytes = spare.unwrap_or_else(|| {
             // Room for the next larger request too.
             Vec::with_capacity(len.next_power_of_two().clamp(64 << 10, SPARE_MAX))
-        };
+        });
+        if clear {
+            bytes.clear();
+        }
         bytes.resize(len, 0);
         Scratch { bytes, keep: true }
     }
@@ -4633,6 +4643,23 @@ mod tests {
         })
         .join()
         .expect("the worker");
+    }
+
+    #[test]
+    fn a_file_read_reuses_initialised_bytes_without_clearing_the_prefix() {
+        std::thread::spawn(|| {
+            let mut first = Scratch::zeroed(4096);
+            first.fill(0xa5);
+            drop(first);
+
+            let read = Scratch::for_read(8192);
+            assert!(read[..4096].iter().all(|&byte| byte == 0xa5));
+            assert!(read[4096..].iter().all(|&byte| byte == 0));
+            drop(read);
+
+            let cleared = Scratch::zeroed(8192);
+            assert!(cleared.iter().all(|&byte| byte == 0));
+        }).join().unwrap();
     }
 
     /// A worker keeps three spare buffers at most; the rest are let go at the

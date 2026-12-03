@@ -531,8 +531,8 @@ struct Library {
     /// The directory consulted when opening the library. An unidentified
     /// adapter or an unreadable scoped cache leaves this unset.
     cache: Option<PathBuf>,
-    /// Only a mapped scoped file can be replaced by this run's saves.
-    mapped_scoped: bool,
+    /// Whether the adapter's own persisted cache was accepted by D3D12.
+    loaded_scoped: bool,
     /// Pipelines stored since the last save.
     added: AtomicU64,
     /// Stores share it and a save takes it alone: the size the library
@@ -712,8 +712,8 @@ fn library() -> Option<&'static Library> {
                 if library.warm {
                     LOADED_AT.store(crate::host::now_ms(), Ordering::Relaxed);
                 }
+                library.loaded_scoped = loaded_scoped && library.warm;
                 if let Blob::Mapped(file) = &library._blob {
-                    library.mapped_scoped = loaded_scoped;
                     VIEW[1].store(file.len, Ordering::Relaxed);
                     VIEW[0].store(file.at.Value as usize, Ordering::Relaxed);
                 }
@@ -768,7 +768,7 @@ fn open(device: &ID3D12Device1, blob: Blob) -> Option<Library> {
                     library,
                     _blob: blob,
                     cache: None,
-                    mapped_scoped: false,
+                    loaded_scoped: false,
                     added: AtomicU64::new(0),
                     saving: RwLock::new(()),
                     warm: true,
@@ -787,11 +787,17 @@ fn open(device: &ID3D12Device1, blob: Blob) -> Option<Library> {
         library,
         _blob: Blob::None,
         cache: None,
-        mapped_scoped: false,
+        loaded_scoped: false,
         added: AtomicU64::new(0),
         saving: RwLock::new(()),
         warm: false,
     })
+}
+
+/// Opens the same adapter cache the pipeline builder uses. An accepted legacy
+/// blob does not validate the adapter's shared preload marks.
+pub(super) fn has_saved_adapter_cache() -> bool {
+    library().is_some_and(|library| library.loaded_scoped)
 }
 
 /// This run's library: not open yet (0), new or refused (1), made from one
@@ -1217,6 +1223,17 @@ pub(super) fn save_preload() -> std::io::Result<()> {
     check_preload_save(saved, pending)
 }
 
+/// The shared warm journal needs a published file for this adapter.
+pub(super) fn save_shared_preload() -> std::io::Result<()> {
+    let dir = library().and_then(|library| library.cache.as_deref())
+        .ok_or_else(|| std::io::Error::other("the selected adapter has no writable pipeline library"))?;
+    save_preload()?;
+    if !dir.join(LIBRARY_FILE).is_file() && !dir.join(NEXT_FILE).is_file() {
+        return Err(std::io::Error::other("the selected adapter has no published pipeline library"));
+    }
+    Ok(())
+}
+
 fn check_preload_save(saved: std::io::Result<usize>, pending: u64) -> std::io::Result<()> {
     saved?;
     if pending > 0 {
@@ -1425,7 +1442,7 @@ fn save_library(library: &Library, now: bool) -> std::io::Result<usize> {
     };
     library.added.store(0, Ordering::Relaxed);
     SAVED.store(size as u64, Ordering::Relaxed);
-    if in_place && library.mapped_scoped {
+    if in_place && library.loaded_scoped && matches!(&library._blob, Blob::Mapped(_)) {
         REPLACED[1].store(crate::host::now_ms(), Ordering::Relaxed);
         REPLACED[0].fetch_add(1, Ordering::Relaxed);
     }
@@ -1651,7 +1668,7 @@ fn compact() {
         Ok(CompactWrite::Written((Rebuilt { kept, again, refused }, size))) => {
             library.added.store(0, Ordering::Relaxed);
             SAVED.store(size as u64, Ordering::Relaxed);
-            if !dir.join(NEXT_FILE).exists() && library.mapped_scoped {
+            if !dir.join(NEXT_FILE).exists() && library.loaded_scoped && matches!(&library._blob, Blob::Mapped(_)) {
                 REPLACED[1].store(crate::host::now_ms(), Ordering::Relaxed);
                 REPLACED[0].fetch_add(1, Ordering::Relaxed);
             }

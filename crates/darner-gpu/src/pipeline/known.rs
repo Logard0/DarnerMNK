@@ -530,9 +530,14 @@ pub fn use_library(shaders: PathBuf) {
     crate::shader_cache::use_shader_cache(shaders);
 }
 
-/// Writes the library [`use_library`] filled.
-pub fn keep_library() {
-    super::library::save(true);
+/// Whether D3D12 accepted the selected adapter's saved pipeline library.
+pub fn has_saved_adapter_library() -> bool {
+    super::library::has_saved_adapter_cache()
+}
+
+/// Publishes the shared library before its completed pipelines are marked.
+pub fn keep_library() -> std::io::Result<()> {
+    super::library::save_shared_preload()
 }
 
 /// Finishes an offline preload by publishing its host pipeline library.

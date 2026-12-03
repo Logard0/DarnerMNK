@@ -15766,10 +15766,9 @@ struct Batch {
     textures: ByCopy<(usize, usize)>,
     /// Those due ([`Batch::refresh_textures`]).
     due: Vec<std::sync::Arc<crate::texture::Staging>>,
-    /// Room for the refreshes and the textures due that a title write leaves
-    /// pending ([`Batch::flush_touching`]).
-    later: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
-    later_due: Vec<std::sync::Arc<crate::texture::Staging>>,
+    /// Scratch space for refreshes that overlap a title write.
+    touching: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
+    touching_due: Vec<std::sync::Arc<crate::texture::Staging>>,
     /// What copies at their place in the submission's lists put into title
     /// memory ([`place`]): the host copy, the title address, the bytes.
     placed: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, Vec<u8>)>,
@@ -16197,8 +16196,8 @@ impl Batch {
         self.index.clear();
         self.textures.clear();
         self.due.clear();
-        self.later.clear();
-        self.later_due.clear();
+        self.touching.clear();
+        self.touching_due.clear();
         self.placed.clear();
         self.forwards.clear();
         self.kept.clear();
@@ -16806,31 +16805,35 @@ impl Batch {
     /// the write as after it.
     fn flush_touching(&mut self, dst: usize, len: usize, aliases: &[usize]) {
         let end = dst.saturating_add(len);
-        let mut later_due = std::mem::take(&mut self.later_due);
         if !self.due.is_empty() {
-            later_due.extend(self.due.extract_if(.., |staging| {
+            self.touching_due.extend(self.due.extract_if(.., |staging| {
                 let (at, n) = staging.memory();
-                !written_over(at, at.saturating_add(n), dst, end, aliases)
+                written_over(at, at.saturating_add(n), dst, end, aliases)
             }));
-            SCOPED[7].fetch_add(later_due.len() as u64, Ordering::Relaxed);
-            self.refresh_textures();
-            self.due.append(&mut later_due);
+            SCOPED[7].fetch_add(self.due.len() as u64, Ordering::Relaxed);
+            if !self.touching_due.is_empty() {
+                std::mem::swap(&mut self.due, &mut self.touching_due);
+                self.refresh_textures();
+                std::mem::swap(&mut self.due, &mut self.touching_due);
+            }
         }
-        self.later_due = later_due;
         if self.refreshes.is_empty() {
             return;
         }
-        let mut later = std::mem::take(&mut self.later);
-        later.extend(self.refreshes.extract_if(.., |(shadow, _, _)| {
+        self.touching.extend(self.refreshes.extract_if(.., |(shadow, _, _)| {
             let (start, bytes) = shadow.span();
             let start = start as usize;
-            !written_over(start, start.saturating_add(bytes as usize), dst, end, aliases)
+            written_over(start, start.saturating_add(bytes as usize), dst, end, aliases)
         }));
-        SCOPED[1].fetch_add(self.refreshes.len() as u64, Ordering::Relaxed);
-        SCOPED[2].fetch_add(later.len() as u64, Ordering::Relaxed);
+        SCOPED[1].fetch_add(self.touching.len() as u64, Ordering::Relaxed);
+        SCOPED[2].fetch_add(self.refreshes.len() as u64, Ordering::Relaxed);
+        // A write outside the pending copies leaves their positions intact.
+        if self.touching.is_empty() {
+            return;
+        }
+        std::mem::swap(&mut self.refreshes, &mut self.touching);
         self.flush_refreshes();
-        self.refreshes.append(&mut later);
-        self.later = later;
+        std::mem::swap(&mut self.refreshes, &mut self.touching);
         for (at, (shadow, _, _)) in self.refreshes.iter().enumerate() {
             self.index.insert(std::sync::Arc::as_ptr(shadow) as usize, at);
         }
@@ -22035,6 +22038,28 @@ mod refresh_tests {
         assert_eq!(title_bytes(a_at), a_now);
         assert_eq!(held(a_data), a_now, "the refresh after the write has what it put");
         assert_eq!(held(b_data), vec![4; LEN], "the pending refresh got the title's bytes at the last flush");
+    }
+
+    #[test]
+    fn disjoint_title_write_keeps_the_pending_refresh_index() {
+        let _one = one_submission();
+        let region = title(3 * PAGE, false);
+        let a = Shadow::unbacked(region as u64, memory(PAGE), PAGE as u64, false);
+        let b = Shadow::unbacked((region + PAGE) as u64, memory(PAGE), PAGE as u64, false);
+        let a_key = Arc::as_ptr(&a) as usize;
+        let b_key = Arc::as_ptr(&b) as usize;
+        let mut batch = Batch::default();
+        batch.add(&a, region, PAGE);
+        batch.add(&b, region + PAGE, PAGE);
+
+        batch.flush_touching(region + 2 * PAGE, PAGE, &[]);
+
+        assert_eq!(batch.last_index, (b_key, 1));
+        assert_eq!(batch.index.get(&a_key), Some(&0));
+        assert_eq!(batch.index.get(&b_key), Some(&1));
+        assert_eq!(batch.refreshes.len(), 2);
+        assert!(Arc::ptr_eq(&batch.refreshes[0].0, &a));
+        assert!(Arc::ptr_eq(&batch.refreshes[1].0, &b));
     }
 
     /// The same physical pages shown at two addresses: a title write through
