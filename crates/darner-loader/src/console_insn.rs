@@ -636,9 +636,14 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
     match what {
         ConsoleOnly::Ud2 => return 0,
         ConsoleOnly::Clwb => {
-            // Nothing to write back on the PC. If it crosses a patch boundary, just emulate.
+            // Nothing to write back on the PC. If it cannot be patched in place (e.g.
+            // crosses a 16-byte boundary), let the crash module's `clwb_loop` handler
+            // execute the whole write-back loop in one exception instead of faulting
+            // per cache line.
             // SAFETY: the title's code, where the instruction just faulted.
-            unsafe { patch(rip, &code[..len], &[0x90; 16][..len], rip) };
+            if !unsafe { patch(rip, &code[..len], &[0x90; 16][..len], rip) } {
+                return 0;
+            }
         }
         ConsoleOnly::Monitorx | ConsoleOnly::Mwaitx => {
             // Without a prefix, so 3 bytes: replaced, the next pass does not fault.
@@ -902,6 +907,29 @@ mod tests {
             let mut m: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
             VirtualQuery(page.cast(), &mut m, size_of_val(&m));
             assert_eq!(m.Protect, PAGE_EXECUTE_READ);
+            VirtualFree(page.cast(), 0, MEM_RELEASE);
+        }
+    }
+
+    #[test]
+    fn unpatchable_clwb_leaves_fault_for_loop_handler() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        if !std::is_x86_feature_detected!("cmpxchg16b") {
+            return;
+        }
+        // SAFETY: isolated RWX test page owned by this test.
+        unsafe {
+            let page = VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE).cast::<u8>();
+            assert!(!page.is_null());
+            let clwb = [0x66, 0x0f, 0xae, 0x31, 0xc3];
+            // Offset 14 crosses the 16-byte boundary -> unpatchable, returns 0 for `crash::clwb_loop`.
+            std::ptr::copy_nonoverlapping(clwb.as_ptr(), page.add(14), clwb.len());
+            let mut ctx: CONTEXT = std::mem::zeroed();
+            ctx.Rip = page as u64 + 14;
+            assert_eq!(emulate(&mut ctx), 0);
+            assert_eq!(ctx.Rip, page as u64 + 14);
             VirtualFree(page.cast(), 0, MEM_RELEASE);
         }
     }

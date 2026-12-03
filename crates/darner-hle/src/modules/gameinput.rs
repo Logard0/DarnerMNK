@@ -1361,6 +1361,8 @@ pub struct Hub {
     source: Mutex<Box<dyn Source>>,
     /// The title sees one pad ([`one_pad`]).
     one_pad: bool,
+    /// Bitmask of host pad slots that were present in the most recent poll.
+    present: std::sync::atomic::AtomicU8,
     state: Mutex<State>,
     /// A device callback returned.
     returned: Condvar,
@@ -1398,6 +1400,7 @@ impl Hub {
             devices: std::array::from_fn(Device::new),
             source: Mutex::new(source),
             one_pad,
+            present: std::sync::atomic::AtomicU8::new(0),
             state: Mutex::new(State {
                 slots: Default::default(),
                 callbacks: Vec::new(),
@@ -1436,10 +1439,18 @@ impl Hub {
     }
 
     /// Reads the host once; device callbacks run on the calling thread.
+    fn present(&self) -> u8 {
+        self.present.load(Ordering::Relaxed)
+    }
+
     fn poll(&self) {
         let (pads, keys, mouse, overlay, scripted) = {
             let mut source = lock(&self.source);
             let mut pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
+            let present = pads.iter().enumerate().fold(0u8, |mask, (slot, pad)| {
+                if pad.is_some() { mask | (1u8 << slot) } else { mask }
+            });
+            self.present.store(present, Ordering::Relaxed);
             padtape::apply(&mut pads);
             // An outside tool's pads (`DARNER_REMOTE`), on this poll thread.
             #[cfg(windows)]
@@ -2225,15 +2236,20 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
         unsafe { *params }
     };
     let speed = |level: f32| (level.clamp(0.0, 1.0) * f32::from(u16::MAX)) as u16;
-    let mut source = lock(&device.hub().source);
     if one_pad {
-        // The one pad is every host pad.
+        let present = device.hub().present();
+        if present == 0 {
+            return;
+        }
+        let mut source = lock(&device.hub().source);
+        // The one pad is every host pad present at the last poll.
         for slot in 0..PADS {
-            if source.pad(slot).is_some() {
+            if present & (1u8 << slot) != 0 {
                 source.rumble(slot, speed(low), speed(high));
             }
         }
     } else {
+        let mut source = lock(&device.hub().source);
         source.rumble(device.index, speed(low), speed(high));
     }
 }

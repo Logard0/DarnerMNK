@@ -89,10 +89,13 @@ pub(crate) fn all() -> Vec<HleModule> {
     all.push(xmem::module());
     #[cfg(windows)]
     all.push(xsystem::module());
-    // Hardware ray tracing (`DARNER_HW_RT=1`): the title's `XboxBvhBuilder.dll` is ours.
+    // Hardware ray tracing (`DARNER_HW_RT=1`) or `DARNER_BVH_STUB=1`: the title's
+    // `XboxBvhBuilder.dll` is ours.
     #[cfg(windows)]
     if darner_gpu::hwrt::requested() {
         all.push(xboxbvh::module());
+    } else if xboxbvh::stub() {
+        all.push(xboxbvh::stub_module());
     }
     all
 }
