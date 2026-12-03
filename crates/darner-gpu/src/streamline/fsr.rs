@@ -962,13 +962,12 @@ pub(crate) fn before_present(
     // Both providers receive PrepareV2. A present without interpolation
     // breaks the history even if the swap chain keeps advancing frame IDs.
     live.reset_history = !on;
-    if live.ml.is_some() {
-        if on && live.first_present_count.is_none() && !live.reported_presents {
+    if live.ml.is_some()
+        && on && live.first_present_count.is_none() && !live.reported_presents {
             // SAFETY: this is the live swap chain and presents are serialized.
             live.first_present_count = unsafe { swap_chain.GetLastPresentCount() }.ok();
             live.generated_start = GENERATED_DISPATCHES.load(Relaxed);
             live.prepare_start = frame_id;
-        }
     }
     if ON.swap(on, Relaxed) != on {
         tracing::info!(on, frame_id, reset_history = on && reset_history, "FSR 3 frame generation switched");
