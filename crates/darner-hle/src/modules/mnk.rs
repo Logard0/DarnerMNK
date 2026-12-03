@@ -433,6 +433,27 @@ pub(crate) fn parse_for_test(file: &str) -> Bindings {
 }
 
 const SHIPPED_BINDINGS: &str = include_str!("../../../../bindings.ini");
+const SHIPPED_BINDINGS_MARKER: &str = "# DarnerMNK-Layout = 1";
+
+fn ensure_bindings_file(file: &std::path::Path) {
+    if !file.exists() {
+        if let Some(dir) = file.parent()
+            && !dir.as_os_str().is_empty()
+        {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(file, SHIPPED_BINDINGS);
+        return;
+    }
+    if let Ok(existing) = std::fs::read_to_string(file)
+        && !existing.lines().any(|l| l.trim() == SHIPPED_BINDINGS_MARKER)
+    {
+        if !existing.trim().is_empty() {
+            let _ = std::fs::write(file.with_extension("ini.bak"), existing.as_bytes());
+        }
+        let _ = std::fs::write(file, SHIPPED_BINDINGS);
+    }
+}
 
 fn default_bindings_path() -> Option<std::path::PathBuf> {
     if cfg!(test) || std::env::var_os("DARNER_MNK").is_some_and(|v| v == "0") {
@@ -447,10 +468,7 @@ fn default_bindings_path() -> Option<std::path::PathBuf> {
                 .map(|local| std::path::PathBuf::from(local).join("darner"))
         })?;
     let file = dir.join("bindings.ini");
-    if !file.exists() {
-        let _ = std::fs::create_dir_all(&dir);
-        let _ = std::fs::write(&file, SHIPPED_BINDINGS);
-    }
+    ensure_bindings_file(&file);
     Some(file)
 }
 
@@ -759,7 +777,15 @@ pub(super) fn sample() -> Option<PadState> {
         m.update_look(delta, now, elapsed, look_sens);
         m.last = Some(now);
     }
-    let wheel_key = poll_wheel_key();
+    let seat = crate::mousehook::vehicle_seat();
+    let driving = seat == super::VehicleSeat::Driver;
+    let wheel_active = crate::mousehook::is_radial_wheel_active();
+    let wheel_key = if wheel_active || crate::mousehook::is_map_active() {
+        clear_wheel();
+        None
+    } else {
+        poll_wheel_key()
+    };
     // Mouse buttons: the message pump's own record of them, beside the
     // asynchronous read. The poll runs on a worker that reads no messages,
     // so a queue-based read there proves nothing; the pump runs on the
@@ -784,43 +810,50 @@ pub(super) fn sample() -> Option<PadState> {
             if is_mouse_button(vk) { down || latched(vk) } else { down }
         }
     };
-    let mut axes = b
-        .axes
-        .each_ref()
-        .map(|keys| u8::from(keys.iter().copied().any(held)) as f32);
+    let lt_axis = super::trigger_axis(&b.axes[0], driving, held);
+    let rt_axis = super::trigger_axis(&b.axes[1], driving, held);
+    let mut axes = [lt_axis, rt_axis, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    for (slot, keys) in axes[2..].iter_mut().zip(&b.axes[2..]) {
+        if keys.iter().copied().any(held) {
+            *slot = 1.0;
+        }
+    }
     let mut buttons = b
         .buttons
         .iter()
-        .filter(|(vk, _)| held(*vk))
-        .fold(0, |v, (_, bit)| v | bit);
-    let aim_held = held(2) || axes[0] > 0.0;
-    for &(vk, bit, lt, rt) in &b.combos {
-        if matches!(vk, WHEEL_UP | WHEEL_DOWN) && lt && !aim_held {
-            continue;
-        }
-        if held(vk) {
-            buttons |= bit;
-            if lt {
-                axes[0] = 1.0;
-            }
-            if rt {
-                axes[1] = 1.0;
-            }
-        }
+        .filter(|&&(vk, _)| !super::seat_claims_key(&b, seat, vk) && held(vk))
+        .fold(0, |v, &(_, bit)| v | bit);
+    let (combo_buttons, combo_lt, combo_rt) = super::eval_combos(&b, seat, lt_axis, held);
+    buttons |= combo_buttons;
+    if combo_lt > axes[0] {
+        axes[0] = combo_lt;
     }
-    if b.switch_char.iter().copied().any(held) {
-        buttons |= RIGHT | RIGHT_SHOULDER;
+    if combo_rt > axes[1] {
+        axes[1] = combo_rt;
     }
-    buttons |= poll_hold_pulses(&b.holds, held);
-    if darner_gpu::lmb_melee_hip() && held(1) && !held(2) {
+    buttons |= poll_hold_pulses(&b.holds, |vk| !super::seat_claims_key(&b, seat, vk) && held(vk));
+    if darner_gpu::lmb_melee_hip()
+        && seat == super::VehicleSeat::None
+        && !wheel_active
+        && held(1)
+        && !held(2)
+    {
         buttons |= X;
     }
+    let (left_trigger, right_trigger, left_y) = if driving {
+        // SAFETY: async queries for bike/boat pitch modifiers while driving.
+        let pitch_up = if (unsafe { GetAsyncKeyState(0xA0) }) < 0 { 1.0 } else { 0.0 };
+        let pitch_down = if (unsafe { GetAsyncKeyState(0xA2) }) < 0 { 1.0 } else { 0.0 };
+        (axes[0].max(axes[4]), axes[1].max(axes[5]), pitch_up - pitch_down)
+    } else {
+        (axes[0], axes[1], axes[5] - axes[4])
+    };
     Some(PadState {
         buttons,
-        left_trigger: axes[0],
-        right_trigger: axes[1],
+        left_trigger,
+        right_trigger,
         left_x: axes[3] - axes[2],
-        left_y: axes[5] - axes[4],
+        left_y,
         right_x: if m.stick[0] != 0.0 { m.stick[0] } else { axes[7] - axes[6] },
         right_y: if m.stick[1] != 0.0 { m.stick[1] } else { axes[9] - axes[8] },
     })
@@ -988,5 +1021,26 @@ DpadDown = wheeldown",
         // Holding continuously does not re-trigger once expired until released and pressed again.
         assert_eq!(step_hold_pulses(&mut st, 670, &holds, |vk| vk == b'U'), UP);
         assert_eq!(step_hold_pulses(&mut st, 1220, &holds, |vk| vk == b'U'), 0);
+    }
+
+    #[test]
+    fn ensure_bindings_file_migrates_legacy_and_keeps_marked() {
+        let dir = std::env::temp_dir().join(format!("darner-mnk-ensure-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = dir.join("bindings.ini");
+        ensure_bindings_file(&file);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), SHIPPED_BINDINGS);
+
+        let marked = format!("{SHIPPED_BINDINGS_MARKER}\nY = E\n");
+        std::fs::write(&file, &marked).unwrap();
+        ensure_bindings_file(&file);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), marked);
+
+        let legacy = "Y = F\n";
+        std::fs::write(&file, legacy).unwrap();
+        ensure_bindings_file(&file);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), SHIPPED_BINDINGS);
+        assert_eq!(std::fs::read_to_string(file.with_extension("ini.bak")).unwrap(), legacy);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

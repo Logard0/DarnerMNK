@@ -42,7 +42,7 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, VK_DOWN, VK_ESCAPE, VK_F1, VK_LBUTTON, VK_LEFT, VK_RBUTTON, VK_RETURN, VK_RIGHT, VK_UP,
+    GetAsyncKeyState, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_F1, VK_LBUTTON, VK_LEFT, VK_RBUTTON, VK_RETURN, VK_RIGHT, VK_UP,
 };
 
 use super::font::{Canvas, Face, Rgb, border, bpp, glyph, layout_scale, s, shadow, text_px, theme, ui_scale};
@@ -1275,7 +1275,7 @@ fn watch_keys() {
     static WATCH: std::sync::Once = std::sync::Once::new();
     WATCH.call_once(|| {
         let _ = std::thread::Builder::new().name("settings menu keys".into()).spawn(|| {
-            const WATCHED: [u16; 9] = [VK_F1, VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_RETURN, VK_ESCAPE, VK_LBUTTON, VK_RBUTTON];
+            const WATCHED: [u16; 10] = [VK_F1, VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_RETURN, VK_DELETE, VK_ESCAPE, VK_LBUTTON, VK_RBUTTON];
             let ours = focused();
             let now = Instant::now();
             // A key held as the watch begins is not a press.
@@ -2071,28 +2071,44 @@ impl Menu {
         }
     }
 
-    /// While a binding waits for its key: the key or button pressed is written.
-    fn hear_binding(&mut self) {
+    /// Clears a bind row and formats the status note (truncated to `COLUMNS`).
+    fn clear_bind(b: &mut binds::Binds, spec: &'static binds::RowSpec) -> String {
+        let label = b.tr(spec.row_key);
+        let note = if b.set(spec.name, "") {
+            format!("{label}: {}", b.tr("none"))
+        } else {
+            b.tr("save_err").to_owned()
+        };
+        note.chars().take(COLUMNS as usize).collect()
+    }
+
+    /// While a binding waits for its key: the key, wheel direction, or button pressed is written.
+    fn hear_binding(&mut self, wheel_vk: Option<u8>) {
         let Some(b) = self.binds.as_mut() else { return };
-        let vk = match b.heard() {
-            binds::Heard::Key(vk) => vk,
-            binds::Heard::Lost => {
+        let vk = if let Some(wvk) = wheel_vk && b.waiting.is_some() {
+            b.waiting = None;
+            if !focused() {
                 self.note = b.tr("lost").to_owned();
                 self.changed = true;
                 return;
             }
-            binds::Heard::Nothing => return,
+            wvk
+        } else {
+            match b.heard() {
+                binds::Heard::Key(vk) => vk,
+                binds::Heard::Lost => {
+                    self.note = b.tr("lost").to_owned();
+                    self.changed = true;
+                    return;
+                }
+                binds::Heard::Nothing => return,
+            }
         };
         let Some(spec) = b.spec_at(b.at) else { return };
         let label = b.tr(spec.row_key);
         let save_err = b.tr("save_err");
         self.note = if vk == 0x2E {
-            let none_word = b.tr("none");
-            if b.set(spec.name, "") {
-                format!("{label}: {none_word}")
-            } else {
-                save_err.to_owned()
-            }
+            Self::clear_bind(b, spec)
         } else {
             let key = binds::name(vk);
             if b.append {
@@ -2911,7 +2927,8 @@ impl Menu {
             if let Some(b) = self.binds.as_mut() {
                 let n = b.total_rows();
                 let at = b.at;
-                let spec_name = b.spec_at(at).map(|s| s.name);
+                let spec = b.spec_at(at);
+                let spec_name = spec.map(|s| s.name);
                 let is_sens = matches!(spec_name, Some(binds::SENSITIVITY | binds::AIM_SENSITIVITY));
                 if b.waiting.is_none() {
                     match vk {
@@ -2939,8 +2956,13 @@ impl Menu {
                                 self.adjust_bind_sensitivity(name, step);
                             }
                         }
-                        VK_RIGHT if spec_name.is_some() => self.activate_bind_row(at, true),
+                        VK_RIGHT if spec.is_some() => self.activate_bind_row(at, true),
                         VK_RETURN if !is_sens => self.activate_bind_row(at, false),
+                        VK_DELETE if !is_sens => {
+                            if let Some(s) = spec {
+                                self.note = Self::clear_bind(b, s);
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -2980,16 +3002,21 @@ impl Menu {
             self.changed = true;
             pending_hit = cursor.and_then(|pos| self.hit_test(pos));
         }
+        let mut wheel_vk = None;
         if Self::open() {
             let notches = crate::take_settings_menu_wheel_notches();
             if notches != 0 {
-                self.scroll(notches);
+                if self.binds.as_ref().is_some_and(|b| b.waiting.is_some()) {
+                    wheel_vk = Some(if notches > 0 { 0x0E } else { 0x0F });
+                } else {
+                    self.scroll(notches);
+                }
             }
         }
         if toggles != 0 {
             PAD_TOGGLES.fetch_sub(toggles, Ordering::Release);
         }
-        self.hear_binding();
+        self.hear_binding(wheel_vk);
     }
 
     /// Records the copy of the box onto `back` (in the copy-destination state).
@@ -3367,6 +3394,14 @@ mod binds {
             let path = set("DARNER_MNK_BINDINGS")
                 .or_else(|| set("DARNER_HOME").map(|home| home.join("bindings.ini")))
                 .or_else(|| set("LOCALAPPDATA").map(|base| base.join("darner").join("bindings.ini")))?;
+            if !path.exists() && std::env::var_os("DARNER_MNK").is_none_or(|v| v != "0") {
+                if let Some(dir) = path.parent()
+                    && !dir.as_os_str().is_empty()
+                {
+                    let _ = std::fs::create_dir_all(dir);
+                }
+                let _ = super::write_whole(&path, SHIPPED_BINDINGS.as_bytes());
+            }
             Self::read(path)
         }
 
@@ -3496,6 +3531,7 @@ mod binds {
 
         pub(super) fn listen(&mut self, append: bool) {
             self.append = append;
+            crate::SETTINGS_MENU_WHEEL.store(0, Relaxed);
             self.waiting = Some(held());
         }
 
@@ -3584,6 +3620,8 @@ mod binds {
             4 => "Mouse3".into(),
             5 => "Mouse4".into(),
             6 => "Mouse5".into(),
+            0x0E => "WheelUp".into(),
+            0x0F => "WheelDown".into(),
             8 => "Backspace".into(),
             9 => "Tab".into(),
             13 => "Enter".into(),
@@ -4165,7 +4203,10 @@ mod tests {
         assert!(binds::edited("A = Shift\n", "LB", "Tab").ends_with("LB = Tab\n"));
         let b = binds::Binds::of(&edited);
         assert_eq!((b.value("rt").as_str(), b.value("Y").as_str(), b.value("LB").as_str()), ("MOUSE1", "E", ""));
-        assert_eq!((binds::name(b'W'), binds::name(1), binds::name(0xA2)), ("W".to_owned(), "Mouse1".to_owned(), "0xA2".to_owned()));
+        assert_eq!(
+            (binds::name(b'W'), binds::name(1), binds::name(0x0E), binds::name(0x0F), binds::name(0xA2)),
+            ("W".to_owned(), "Mouse1".to_owned(), "WheelUp".to_owned(), "WheelDown".to_owned(), "0xA2".to_owned())
+        );
         let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), launched: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, failed_at: None, imports: Vec::new(), import_at: 0, picking: false, binds: Some(b), backbuffer: (0, 0), last_cursor: None, preset_pick: None };
         menu.started = menu.values.clone();
         let cat = binds::catalog();
