@@ -535,9 +535,9 @@ pub fn has_saved_adapter_library() -> bool {
     super::library::has_saved_adapter_cache()
 }
 
-/// Writes the library [`use_library`] filled.
-pub fn keep_library() {
-    super::library::save(true);
+/// Publishes the shared library before its completed pipelines are marked.
+pub fn keep_library() -> std::io::Result<()> {
+    super::library::save_shared_preload()
 }
 
 /// Finishes an offline preload by publishing its host pipeline library.

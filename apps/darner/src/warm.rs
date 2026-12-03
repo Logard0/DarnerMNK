@@ -418,14 +418,19 @@ fn fill_library(
         .clamp(1, 16);
     let (count, stored) = (AtomicUsize::new(0), AtomicUsize::new(0));
     let pending = Mutex::new(Vec::<usize>::new());
-    let flush = || {
-        // Taken before the save: everything in the list was stored before it was put there.
-        let taken = std::mem::take(&mut *lock(&pending));
-        known::keep_library();
-        let mut out = lock(done_out);
-        for name in taken.iter().filter_map(|n| names.get(n)) {
-            let _ = writeln!(out, "{marks} {name}");
+    let flush = || -> Result<()> {
+        // Keep the pending marks for the next checkpoint if publication fails.
+        let mut pending = lock(&pending);
+        if pending.is_empty() {
+            return Ok(());
         }
+        known::keep_library().context("saving the shared host pipeline library")?;
+        let mut out = lock(done_out);
+        for name in pending.iter().filter_map(|n| names.get(n)) {
+            writeln!(out, "{marks} {name}").context("recording saved host pipelines")?;
+        }
+        pending.clear();
+        Ok(())
     };
     println!("host pipeline library: making {} pipelines on {threads} threads", made.len());
     std::thread::scope(|s| -> Result<()> {
@@ -445,8 +450,8 @@ fn fill_library(
                         if c.is_multiple_of(250) {
                             println!("{c} of {} in the library, {:.0} s", made.len(), began.elapsed().as_secs_f64());
                         }
-                        if c.is_multiple_of(SAVE_EVERY) {
-                            flush();
+                        if c.is_multiple_of(SAVE_EVERY) && let Err(error) = flush() {
+                            eprintln!("host pipeline library checkpoint deferred: {error:#}");
                         }
                     }
                 });
@@ -454,7 +459,7 @@ fn fill_library(
         }
         Ok(())
     })?;
-    flush();
+    flush()?;
     println!(
         "host pipeline library: {} of {} stored and marked, {:.0} s",
         stored.load(Ordering::Relaxed),

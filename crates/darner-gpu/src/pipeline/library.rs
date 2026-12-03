@@ -1223,6 +1223,17 @@ pub(super) fn save_preload() -> std::io::Result<()> {
     check_preload_save(saved, pending)
 }
 
+/// The shared warm journal needs a published file for this adapter.
+pub(super) fn save_shared_preload() -> std::io::Result<()> {
+    let dir = library().and_then(|library| library.cache.as_deref())
+        .ok_or_else(|| std::io::Error::other("the selected adapter has no writable pipeline library"))?;
+    save_preload()?;
+    if !dir.join(LIBRARY_FILE).is_file() && !dir.join(NEXT_FILE).is_file() {
+        return Err(std::io::Error::other("the selected adapter has no published pipeline library"));
+    }
+    Ok(())
+}
+
 fn check_preload_save(saved: std::io::Result<usize>, pending: u64) -> std::io::Result<()> {
     saved?;
     if pending > 0 {
