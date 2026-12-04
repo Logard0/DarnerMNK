@@ -42,7 +42,7 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, VK_DOWN, VK_ESCAPE, VK_F1, VK_LBUTTON, VK_LEFT, VK_RBUTTON, VK_RETURN, VK_RIGHT, VK_UP,
+    GetAsyncKeyState, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_F1, VK_LBUTTON, VK_LEFT, VK_RBUTTON, VK_RETURN, VK_RIGHT, VK_UP, // [DarnerMNK]
 };
 
 use super::font::{Canvas, Face, Rgb, border, bpp, glyph, layout_scale, s, shadow, text_px, theme, ui_scale};
@@ -217,8 +217,9 @@ fn page_of(var: &str) -> &'static str {
         FRAMEGEN | "DARNER_MENU_FG_TYPE" | "DARNER_MOVIE_GATE" | MFG | FORCE_MFG => "framegen",
         "DARNER_ADVISOR" | "DARNER_FPS_LINE" | HUD_SIDE | "DARNER_FULLSCREEN" | "DARNER_HDR" | LANGUAGE | "DARNER_SKIP_BINK" => "display",
         v if v == "DARNER_PANEL" || v.starts_with("DARNER_PANEL_") => "stats",
-        "DARNER_CONTROLS" | "DARNER_MOUSE_CAPTURE" | "DARNER_MNK" | BINDS | "DARNER_VEHICLE_AUTO_CENTER"
-        | "DARNER_IME_ENGLISH" | "DARNER_KEY_STICK_MENU" => "controls",
+        "DARNER_CONTROLS" | "DARNER_MOUSE_CAPTURE" | "DARNER_MNK" | BINDS
+        | "DARNER_LMB_MELEE" | "DARNER_STEER_RAMP" | "DARNER_WHEEL_TOGGLE" // [DarnerMNK]
+        | "DARNER_VEHICLE_AUTO_CENTER" | "DARNER_IME_ENGLISH" | "DARNER_KEY_STICK_MENU" => "controls",
         HOME_ROW | CACHE_ROW | PRELOAD_JOBS => "tools",
         _ => "advanced",
     }
@@ -553,8 +554,13 @@ const ITEMS: &[Item] = &[
     Item { var: "DARNER_CONTROLS", label: "menu.setting.controls", values: &[("", "menu.value.auto"), ("keyboard", "menu.option.controls.keyboard"), ("gamepad", "menu.option.controls.gamepad"), ("dualsense", "menu.option.controls.dualsense")], live: false },
     Item { var: "DARNER_MOUSE_CAPTURE", label: "menu.setting.mouse_capture", values: UNSET_ON, live: false },
     // Keys and sensitivity in bindings.ini in %LOCALAPPDATA%\darner (apps\darner\src\play.rs).
-    Item { var: "DARNER_MNK", label: "menu.setting.mouse_keyboard", values: UNSET_ON, live: false },
+    // [DarnerMNK]
+    Item { var: "DARNER_MNK", label: "menu.setting.mouse_keyboard", values: &[("", "menu.value.on"), ("0", "menu.value.off")], live: false },
     Item { var: BINDS, label: "menu.setting.key_bindings", values: &[("", "menu.option.key_bindings.default")], live: false },
+    Item { var: "DARNER_LMB_MELEE", label: "LMB MELEE (HIP)", values: &[("", "menu.value.on"), ("0", "menu.value.off")], live: true },
+    Item { var: "DARNER_STEER_RAMP", label: "SMOOTH STEERING (CAR)", values: &[("", "menu.value.on"), ("0", "menu.value.off")], live: true },
+    Item { var: "DARNER_WHEEL_TOGGLE", label: "WHEEL TOGGLE (TAB)", values: UNSET_ON, live: true },
+    // [/DarnerMNK]
     Item { var: "DARNER_VEHICLE_AUTO_CENTER", label: "menu.setting.vehicle_auto_center", values: UNSET_ON, live: true },
     Item { var: "DARNER_KEY_STICK_MENU", label: "menu.setting.map_key_speed", values: &[("0.25", "0.25"), ("0.4", "0.4"), ("", "menu.option.map_key_speed.default"), ("0.75", "0.75"), ("1", "menu.option.map_key_speed.1")], live: true },
     Item { var: "DARNER_IME_ENGLISH", label: "menu.setting.english_keyboard", values: UNSET_ON, live: false },
@@ -650,6 +656,10 @@ fn about_hdr(display: super::hdr::DisplayHdr) -> Option<([&'static str; 3], Rgb)
 /// notes, such as [`ABOUT_NO_DLSS`], go first). Every setting has one
 /// (`every_line_says_what_it_does`).
 fn about_item(var: &str) -> [&'static str; 3] {
+    // [DarnerMNK]
+    if let Some(about) = binds::about_mnk_item(var) {
+        return about;
+    }
     match var {
         PAGE => [
             "menu.setting.page.help.1",
@@ -1250,18 +1260,9 @@ fn auto_status(lines: &[(String, String)]) -> String {
 /// The line under MOUSE AND KEYBOARD that opens the list of key bindings ([`binds`]):
 /// a setting of one value, never saved.
 const BINDS: &str = "DARNER_MENU_KEY_BINDINGS";
-const BINDS_TITLE: &str = "menu.bindings.title";
 const BINDS_HINT: &str = "menu.navigation.escape_back";
-const BINDS_HELP: &str = "menu.bindings.help";
 const BINDS_BACK: &str = "menu.navigation.back_to_settings";
 const BINDS_OFF: &str = "menu.bindings.keyboard_required";
-/// A wait for a key ended because another program came in front ([`binds::Heard::Lost`]).
-const BINDS_LOST: &str = "menu.bindings.focus_lost";
-const ABOUT_BINDS: [&str; 3] = [
-    "menu.help.binds.1",
-    "menu.help.binds.2",
-    "menu.help.binds.3",
-];
 
 /// What the start a restart asks for does before the game.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1637,7 +1638,7 @@ fn watch_keys() {
     static WATCH: std::sync::Once = std::sync::Once::new();
     WATCH.call_once(|| {
         let _ = std::thread::Builder::new().name("settings menu keys".into()).spawn(|| {
-            const WATCHED: [u16; 11] = [VK_F1, VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_RETURN, VK_ESCAPE, VK_LBUTTON, VK_RBUTTON, VK_Q, VK_E];
+            const WATCHED: [u16; 12] = [VK_F1, VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_RETURN, VK_DELETE, VK_ESCAPE, VK_LBUTTON, VK_RBUTTON, VK_Q, VK_E]; // [DarnerMNK]
             let ours = focused();
             let now = Instant::now();
             // A key held as the watch begins is not a press.
@@ -2187,7 +2188,7 @@ fn render_hits(view: &View, layout: &Layout) -> Option<(Canvas, Hits)> {
                 end - c.text_mid(end, mid, &shown, face, *colour, true)
             }
             Row::Bind { value, .. } => {
-                let colour = if value == tr("menu.value.none") { theme::MUTED } else { theme::CYAN };
+                let colour = if value == tr("menu.value.none") || binds::is_none_value(value) { theme::MUTED } else { theme::CYAN }; // [DarnerMNK]
                 let shown = c.fitted(&nice(value), face, px(330.0)).to_owned();
                 px(right) - c.text_mid(px(right), mid, &shown, face, colour, true)
             }
@@ -2608,7 +2609,7 @@ impl Menu {
 
     /// Visible key-binding rows in the current scroll window.
     fn bind_visible_rows(b: &binds::Binds) -> Vec<usize> {
-        let total = binds::ROWS.len() + 1;
+        let total = b.total_rows(); // [DarnerMNK]
         let first = b.at.saturating_sub(ROWS / 2).min(total.saturating_sub(ROWS));
         (first..(first + ROWS).min(total)).collect()
     }
@@ -2803,41 +2804,135 @@ impl Menu {
     }
 
     /// The list KEY BINDINGS opens.
+    // [DarnerMNK]
     fn bind_view(&self, b: &binds::Binds) -> View {
         let visible = Self::bind_visible_rows(b);
         let picked = visible.iter().position(|row| *row == b.at);
+        let tab_rows = b.tab_rows();
+        let reset_row = 2 + tab_rows.len();
         let rows = visible
             .iter()
-            .map(|&row| match binds::ROWS.get(row) {
-                Some((name, label)) => {
-                    let value = b.value(name);
-                    Row::Bind { label, value: if value.is_empty() { tr("menu.value.none").to_owned() } else { value } }
+            .map(|&row| match row {
+                0 => Row::Setting {
+                    label: b.tr("category_label"),
+                    value: b.tr(b.tab.key()).to_owned(),
+                    colour: theme::PINK,
+                    mark: "",
+                    var: "",
+                    toggle: None,
+                    place: Some((b.tab.index() + 1, binds::Tab::ALL.len())),
+                },
+                1 => Row::Setting {
+                    label: b.tr("language_label"),
+                    value: binds::catalog().lang_name(b.lang).to_owned(),
+                    colour: theme::CYAN,
+                    mark: "",
+                    var: "",
+                    toggle: None,
+                    place: Some((b.lang + 1, binds::catalog().len())),
+                },
+                r if r < reset_row => {
+                    let spec = &binds::ROWS[tab_rows[r - 2]];
+                    let value = b.value(spec.name);
+                    if matches!(spec.name, binds::SENSITIVITY | binds::AIM_SENSITIVITY) {
+                        Row::Setting {
+                            label: b.tr(spec.row_key),
+                            value: if value.is_empty() { b.tr("none").to_owned() } else { value },
+                            colour: theme::CYAN,
+                            mark: "",
+                            var: spec.name,
+                            toggle: None,
+                            place: None,
+                        }
+                    } else {
+                        Row::Bind {
+                            label: b.tr(spec.row_key),
+                            value: if value.is_empty() { b.tr("none").to_owned() } else { value },
+                        }
+                    }
                 }
-                None => Row::Line { text: tr(BINDS_BACK).to_owned(), colour: theme::PINK, strong: true, action: false },
+                r if r == reset_row => Row::Line {
+                    text: b.tr("reset").to_owned(),
+                    colour: theme::AMBER,
+                    strong: false,
+                    action: false,
+                },
+                _ => Row::Line {
+                    text: b.tr("back").to_owned(),
+                    colour: theme::PINK,
+                    strong: true,
+                    action: false,
+                },
             })
             .collect();
-        let note = if self.note.is_empty() { "menu.notice.changes_apply_next_start".to_owned() } else { self.note.clone() };
-        let scroll = (visible.first().copied().unwrap_or(0), binds::ROWS.len() + 1);
-        View { title: BINDS_TITLE, hint: BINDS_HINT, help: BINDS_HELP, lead: None, rows, picked, about: ABOUT_BINDS, about_colour: theme::CYAN, note, tabs: None, scroll }
+        let about0 = match b.at {
+            0 => b.tr("about.tab"),
+            1 => b.tr("about.lang"),
+            r if r < reset_row => b.tr(binds::ROWS[tab_rows[r - 2]].pad_key),
+            r if r == reset_row => b.tr("about.reset"),
+            _ => b.tr("about.back"),
+        };
+        let about = [about0, b.tr("about.line1"), b.tr("about.line2")];
+        let note = if self.note.is_empty() { b.tr("note_live").to_owned() } else { self.note.clone() };
+        let scroll = (visible.first().copied().unwrap_or(0), b.total_rows());
+        View { title: b.tr("title"), hint: b.tr("hint"), help: b.tr("help"), lead: None, rows, picked, about, about_colour: theme::CYAN, note, tabs: None, scroll }
     }
 
-    /// While a binding waits for its key: the key or button pressed is written.
-    fn hear_binding(&mut self) {
+    /// Clears a bind row and formats the status note (truncated to `COLUMNS`).
+    fn clear_bind(b: &mut binds::Binds, spec: &'static binds::RowSpec) -> String {
+        let label = b.tr(spec.row_key);
+        let note = if b.set(spec.name, "") {
+            format!("{label}: {}", b.tr("none"))
+        } else {
+            b.tr("save_err").to_owned()
+        };
+        note.chars().take(COLUMNS as usize).collect()
+    }
+
+    /// While a binding waits for its key: the key, wheel direction, or button pressed is written.
+    fn hear_binding(&mut self, wheel_vk: Option<u8>) {
         let Some(b) = self.binds.as_mut() else { return };
-        let vk = match b.heard() {
-            binds::Heard::Key(vk) => vk,
-            binds::Heard::Lost => {
-                self.note = BINDS_LOST.to_owned();
+        let vk = if let Some(wvk) = wheel_vk && b.waiting.is_some() {
+            b.waiting = None;
+            if !focused() {
+                self.note = b.tr("lost").to_owned();
                 self.changed = true;
                 return;
             }
-            binds::Heard::Nothing => return,
+            wvk
+        } else {
+            match b.heard() {
+                binds::Heard::Key(vk) => vk,
+                binds::Heard::Lost => {
+                    self.note = b.tr("lost").to_owned();
+                    self.changed = true;
+                    return;
+                }
+                binds::Heard::Nothing => return,
+            }
         };
-        let (name, label) = binds::ROWS[b.at];
-        let key = binds::name(vk);
-        self.note = if b.set(name, &key) { darner_core::i18n::format("menu.bindings.saved_key", &[&tr(label), &key.to_ascii_uppercase()]) } else { "menu.bindings.save_failed".to_owned() };
+        let Some(spec) = b.spec_at(b.at) else { return };
+        let label = b.tr(spec.row_key);
+        let save_err = b.tr("save_err");
+        self.note = if vk == 0x2E {
+            Self::clear_bind(b, spec)
+        } else {
+            let key = binds::name(vk);
+            if b.append {
+                match b.add(spec.name, &key) {
+                    Some(v) => format!("{label}: {v}"),
+                    None => save_err.to_owned(),
+                }
+            } else if b.set(spec.name, &key) {
+                format!("{label}: {}", key.to_ascii_uppercase())
+            } else {
+                save_err.to_owned()
+            }
+        };
+        self.note = self.note.chars().take(COLUMNS as usize).collect();
         self.changed = true;
     }
+    // [/DarnerMNK]
 
     /// The list IMPORT SAVE opens.
     fn pick_view(&self) -> View {
@@ -2998,6 +3093,9 @@ impl Menu {
             } else {
                 std::env::set_var(var, value);
             }
+        }
+        if binds::apply_mnk_live(var, value) { // [DarnerMNK]
+            return;
         }
         match var {
             // Off (0) or the frames shown for each one rendered, from the next present on.
@@ -3525,6 +3623,48 @@ impl Menu {
         }
     }
 
+    // [DarnerMNK]
+    /// Adjusts `Sensitivity` or `AimSensitivity` inside `KEY BINDINGS` and sets the status note.
+    fn adjust_bind_sensitivity(&mut self, which: &str, step: isize) {
+        let Some(b) = self.binds.as_mut() else { return };
+        let (title, val) = if which == binds::AIM_SENSITIVITY {
+            (b.tr("sens_aim"), b.aim_sensitivity(step))
+        } else {
+            (b.tr("sens_mouse"), b.sensitivity(step))
+        };
+        self.note = match val {
+            Some(v) => format!("{title}: {v}"),
+            None => b.tr("save_err").to_owned(),
+        };
+    }
+
+    /// Executes Enter / click / append on a row inside `KEY BINDINGS`.
+    fn activate_bind_row(&mut self, row: usize, append: bool) {
+        let Some(b) = self.binds.as_mut() else { return };
+        let tab_len = b.tab_rows().len();
+        let reset_row = 2 + tab_len;
+        let back_row = reset_row + 1;
+        if row == back_row {
+            self.binds = None;
+            self.note.clear();
+            return;
+        }
+        if row == reset_row {
+            self.note = if b.reset_defaults() {
+                b.tr("reset_ok")
+            } else {
+                b.tr("save_err")
+            }
+            .to_owned();
+        } else if let Some(spec) = b.spec_at(row) {
+            let label = b.tr(spec.row_key);
+            let prefix = b.tr(if append { "add_2nd_key" } else { "press_key" });
+            b.listen(append);
+            self.note = format!("{prefix}: {label}").chars().take(COLUMNS as usize).collect();
+        }
+    }
+    // [/DarnerMNK]
+
     /// Handles a Left-Click at optional box hit `hit`.
     fn handle_left_click(&mut self, hit: Option<BoxHit>) {
         if self.binds.as_ref().is_some_and(|b| b.waiting.is_some()) {
@@ -3552,20 +3692,23 @@ impl Menu {
             done.at = hit.row;
             self.auto_enter();
         } else if let Some(b) = self.binds.as_mut() {
+            // [DarnerMNK]
             b.at = hit.row;
-            if hit.row == binds::ROWS.len() {
-                self.binds = None;
+            if hit.row == 0 {
+                b.step_tab(hit.step);
                 self.note.clear();
-            } else if binds::ROWS.get(hit.row).is_some_and(|(name, _)| *name == binds::SENSITIVITY) {
-                // The left arrow: down. Anywhere else on the row: up.
-                self.note = match b.sensitivity(hit.step) {
-                    Some(v) => darner_core::i18n::format("menu.bindings.sensitivity", &[&v]),
-                    None => "menu.bindings.save_failed".to_owned(),
-                };
-            } else if let Some((_, label)) = binds::ROWS.get(hit.row) {
-                b.listen();
-                self.note = darner_core::i18n::format("menu.bindings.press_key", &[&tr(label)]);
+            } else if hit.row == 1 {
+                b.step_lang(hit.step);
+                self.note.clear();
+            } else if let Some(spec) = b.spec_at(hit.row)
+                && matches!(spec.name, binds::SENSITIVITY | binds::AIM_SENSITIVITY)
+            {
+                let name = spec.name;
+                self.adjust_bind_sensitivity(name, hit.step);
+            } else {
+                self.activate_bind_row(hit.row, false);
             }
+            // [/DarnerMNK]
         } else if hit.row < ITEMS.len() {
             self.at = hit.row;
             if ITEMS[hit.row].var == BINDS {
@@ -3618,7 +3761,7 @@ impl Menu {
                 let n = self.imports.len() + 1;
                 self.import_at = (self.import_at as isize + dir).rem_euclid(n as isize) as usize;
             } else if let Some(b) = self.binds.as_mut() {
-                let n = binds::ROWS.len() + 1;
+                let n = b.total_rows(); // [DarnerMNK]
                 b.at = (b.at as isize + dir).rem_euclid(n as isize) as usize;
             } else if let Some(done) = self.auto.done.as_mut() {
                 done.step(dir);
@@ -3744,27 +3887,49 @@ impl Menu {
                 continue;
             }
             if let Some(b) = self.binds.as_mut() {
-                let n = binds::ROWS.len() + 1;
-                let sensitivity = binds::ROWS.get(b.at).is_some_and(|(name, _)| *name == binds::SENSITIVITY);
+                // [DarnerMNK]
+                let n = b.total_rows();
+                let at = b.at;
+                let spec = b.spec_at(at);
+                let spec_name = spec.map(|s| s.name);
+                let is_sens = matches!(spec_name, Some(binds::SENSITIVITY | binds::AIM_SENSITIVITY));
                 if b.waiting.is_none() {
                     match vk {
-                        VK_UP => b.at = (b.at + n - 1) % n,
-                        VK_DOWN => b.at = (b.at + 1) % n,
-                        VK_RETURN if b.at == binds::ROWS.len() => self.binds = None,
-                        VK_LEFT | VK_RIGHT if sensitivity => {
-                            self.note = match b.sensitivity(if vk == VK_LEFT { -1 } else { 1 }) {
-                                Some(v) => darner_core::i18n::format("menu.bindings.sensitivity", &[&v]),
-                                None => "menu.bindings.save_failed".to_owned(),
-                            };
+                        VK_UP => b.at = (at + n - 1) % n,
+                        VK_DOWN => b.at = (at + 1) % n,
+                        VK_LEFT | VK_RIGHT if at == 0 => {
+                            b.step_tab(if vk == VK_LEFT { -1 } else { 1 });
+                            self.note.clear();
                         }
-                        VK_RETURN if !sensitivity => {
-                            let label = binds::ROWS[b.at].1;
-                            b.listen();
-                            self.note = darner_core::i18n::format("menu.bindings.press_key", &[&tr(label)]);
+                        VK_LEFT | VK_RIGHT if at == 1 => {
+                            b.step_lang(if vk == VK_LEFT { -1 } else { 1 });
+                            self.note.clear();
+                        }
+                        VK_RETURN if at == 0 => {
+                            b.step_tab(1);
+                            self.note.clear();
+                        }
+                        VK_RETURN if at == 1 => {
+                            b.step_lang(1);
+                            self.note.clear();
+                        }
+                        VK_LEFT | VK_RIGHT if is_sens => {
+                            let step = if vk == VK_LEFT { -1 } else { 1 };
+                            if let Some(name) = spec_name {
+                                self.adjust_bind_sensitivity(name, step);
+                            }
+                        }
+                        VK_RIGHT if spec.is_some() => self.activate_bind_row(at, true),
+                        VK_RETURN if !is_sens => self.activate_bind_row(at, false),
+                        VK_DELETE if !is_sens => {
+                            if let Some(s) = spec {
+                                self.note = Self::clear_bind(b, s);
+                            }
                         }
                         _ => {}
                     }
                 }
+                // [/DarnerMNK]
                 self.changed = true;
                 pending_hit = cursor.and_then(|pos| self.hit_test(pos));
                 continue;
@@ -3812,16 +3977,23 @@ impl Menu {
             self.changed = true;
             pending_hit = cursor.and_then(|pos| self.hit_test(pos));
         }
+        // [DarnerMNK]
+        let mut wheel_vk = None;
         if Self::open() {
             let notches = crate::take_settings_menu_wheel_notches();
             if notches != 0 {
-                self.scroll(notches);
+                if self.binds.as_ref().is_some_and(|b| b.waiting.is_some()) {
+                    wheel_vk = Some(if notches > 0 { 0x0E } else { 0x0F });
+                } else {
+                    self.scroll(notches);
+                }
             }
         }
         if toggles != 0 {
             PAD_TOGGLES.fetch_sub(toggles, Ordering::Release);
         }
-        self.hear_binding();
+        self.hear_binding(wheel_vk);
+        // [/DarnerMNK]
     }
 
     /// Records the copy of the box onto `back` (in the copy-destination state).
@@ -4058,202 +4230,8 @@ pub(crate) fn write_whole(path: &Path, bytes: &[u8]) -> io::Result<()> {
     pending.persist(path).map(|_| ()).map_err(|error| error.error)
 }
 
-mod binds {
-    use std::path::PathBuf;
-    use std::sync::atomic::Ordering::Relaxed;
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
-
-    pub(super) const SENSITIVITY: &str = "Sensitivity";
-    /// The name in the file, and on the line.
-    pub(super) const ROWS: [(&str, &str); 25] = [
-        ("MoveUp", "menu.binding.move_up"),
-        ("MoveDown", "menu.binding.move_down"),
-        ("MoveLeft", "menu.binding.move_left"),
-        ("MoveRight", "menu.binding.move_right"),
-        ("RT", "menu.binding.rt"),
-        ("LT", "menu.binding.lt"),
-        ("A", "menu.binding.a"),
-        ("B", "menu.binding.b"),
-        ("X", "menu.binding.x"),
-        ("Y", "menu.binding.y"),
-        ("LB", "menu.binding.lb"),
-        ("RB", "menu.binding.rb"),
-        ("LS", "menu.binding.ls"),
-        ("RS", "menu.binding.rs"),
-        ("Menu", "menu.binding.menu"),
-        ("View", "menu.binding.view"),
-        ("DpadUp", "menu.binding.dpad_up"),
-        ("DpadDown", "menu.binding.dpad_down"),
-        ("DpadLeft", "menu.binding.dpad_left"),
-        ("DpadRight", "menu.binding.dpad_right"),
-        ("LookUp", "menu.binding.look_up"),
-        ("LookDown", "menu.binding.look_down"),
-        ("LookLeft", "menu.binding.look_left"),
-        ("LookRight", "menu.binding.look_right"),
-        (SENSITIVITY, "menu.binding.sensitivity"),
-    ];
-
-    pub(super) struct Binds {
-        file: PathBuf,
-        text: String,
-        pub(super) at: usize,
-        /// Waiting for a key: what was held when the wait began (it must be let go first).
-        pub(super) waiting: Option<[bool; 256]>,
-    }
-
-    impl Binds {
-        /// The file the game was started with (DARNER_MNK_BINDINGS), if any.
-        pub(super) fn open() -> Option<Binds> {
-            Self::read(PathBuf::from(std::env::var_os("DARNER_MNK_BINDINGS")?))
-        }
-
-        /// The bindings in `file`, if it reads.
-        pub(super) fn read(file: PathBuf) -> Option<Binds> {
-            let text = std::fs::read_to_string(&file).ok()?;
-            Some(Binds { file, text, at: 0, waiting: None })
-        }
-
-        #[cfg(test)]
-        pub(super) fn of(text: &str) -> Binds {
-            Binds { file: PathBuf::new(), text: text.to_owned(), at: 0, waiting: None }
-        }
-
-        /// What the file sets `name` to, upper case ("" if nothing).
-        pub(super) fn value(&self, name: &str) -> String {
-            self.text.lines().find_map(|l| setting(l, name)).map(|v| v.trim().to_ascii_uppercase()).unwrap_or_default()
-        }
-
-        /// `name` set to `value` (its first line replaced, others of it dropped), written.
-        /// What the list shows changes only once the file took it: the text was changed first,
-        /// so after a write that failed (a read-only file, a folder gone, a full disk) the list
-        /// showed a key the game did not use, under COULD NOT SAVE, and the next line that did
-        /// save wrote that key with it.
-        pub(super) fn set(&mut self, name: &str, value: &str) -> bool {
-            let text = with(&self.text, name, value);
-            let written = super::followed(&self.file).and_then(|file| super::write_whole(&file, text.as_bytes())).is_ok();
-            if written {
-                self.text = text;
-                crate::MNK_BINDINGS_CHANGED.fetch_add(1, Relaxed);
-            }
-            written
-        }
-
-        /// The sensitivity a step up or down (0.015 each), written; the new value.
-        pub(super) fn sensitivity(&mut self, step: isize) -> Option<String> {
-            let now = self.value(SENSITIVITY).parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0).unwrap_or(0.135);
-            let next = format!("{:.3}", (now + 0.015 * step as f32).clamp(0.015, 1.5));
-            self.set(SENSITIVITY, &next).then_some(next)
-        }
-
-        pub(super) fn listen(&mut self) {
-            self.waiting = Some(held());
-        }
-
-        /// While waiting: a key or mouse button pressed since (not Esc, which cancels, nor F1).
-        pub(super) fn heard(&mut self) -> Heard {
-            self.heard_from(super::focused(), held)
-        }
-
-        /// [`Binds::heard`]'s rule, with `ours` (a window of ours is in front) and the keys held
-        /// now given. `GetAsyncKeyState` answers for the whole desktop, not for our window: the
-        /// menu's own keys are only counted while we are in front (`watch_keys`), but a wait for
-        /// a key went on after Alt+Tab or a click on another window, and the next key typed or
-        /// button clicked there was written to `bindings.ini`. So a wait ends, with the line as
-        /// it was, as soon as we are not in front, before any key is asked for.
-        pub(super) fn heard_from(&mut self, ours: bool, held: impl FnOnce() -> [bool; 256]) -> Heard {
-            let Some(was) = self.waiting.as_mut() else { return Heard::Nothing };
-            if !ours {
-                self.waiting = None;
-                return Heard::Lost;
-            }
-            let now = held();
-            let key = (1..255).find(|&vk| now[vk] && !was[vk] && !matches!(vk, 0x1B | 0x70)).map(|vk| vk as u8);
-            *was = now;
-            match key {
-                Some(vk) => {
-                    self.waiting = None;
-                    Heard::Key(vk)
-                }
-                None => Heard::Nothing,
-            }
-        }
-    }
-
-    /// What a frame of [`Binds::heard`] came to.
-    #[derive(Debug, PartialEq, Eq)]
-    pub(super) enum Heard {
-        /// Not waiting, or nothing pressed yet.
-        Nothing,
-        /// This key or mouse button: the wait is over.
-        Key(u8),
-        /// Another program is in front: the wait is over and nothing is bound.
-        Lost,
-    }
-
-    fn held() -> [bool; 256] {
-        let mut down = [false; 256];
-        for (vk, d) in down.iter_mut().enumerate().skip(1).take(254) {
-            // SAFETY: a plain query.
-            *d = unsafe { GetAsyncKeyState(vk as i32) } < 0;
-        }
-        down
-    }
-
-    /// The value of a `name = value` line (case aside), comments cut.
-    fn setting<'a>(line: &'a str, name: &str) -> Option<&'a str> {
-        let (k, v) = line.split('#').next()?.split_once('=')?;
-        k.trim().eq_ignore_ascii_case(name).then_some(v)
-    }
-
-    fn with(text: &str, name: &str, value: &str) -> String {
-        let end = if text.contains("\r\n") { "\r\n" } else { "\n" };
-        let mut out: Vec<String> = Vec::new();
-        let mut done = false;
-        for line in text.lines() {
-            if setting(line, name).is_some() {
-                if !done {
-                    out.push(format!("{name} = {value}"));
-                    done = true;
-                }
-                continue;
-            }
-            out.push(line.to_owned());
-        }
-        if !done {
-            out.push(format!("{name} = {value}"));
-        }
-        out.join(end) + end
-    }
-
-    /// A key as the bindings file names it (what the input module reads).
-    pub(super) fn name(vk: u8) -> String {
-        match vk {
-            b'A'..=b'Z' | b'0'..=b'9' => (vk as char).to_string(),
-            1 => "Mouse1".into(),
-            2 => "Mouse2".into(),
-            4 => "Mouse3".into(),
-            5 => "Mouse4".into(),
-            6 => "Mouse5".into(),
-            8 => "Backspace".into(),
-            9 => "Tab".into(),
-            13 => "Enter".into(),
-            16 => "Shift".into(),
-            17 => "Ctrl".into(),
-            18 => "Alt".into(),
-            32 => "Space".into(),
-            37 => "Left".into(),
-            38 => "Up".into(),
-            39 => "Right".into(),
-            40 => "Down".into(),
-            _ => format!("0x{vk:02X}"),
-        }
-    }
-
-    #[cfg(test)]
-    pub(super) fn edited(text: &str, name: &str, value: &str) -> String {
-        with(text, name, value)
-    }
-}
+#[path = "menu_binds.rs"]
+mod binds; // [DarnerMNK]
 
 #[cfg(test)]
 mod tests {
@@ -5019,35 +4997,59 @@ mod tests {
 
     #[test]
     fn key_bindings_are_shown_and_written() {
+        // [DarnerMNK]
         let text = "# keys\r\nSensitivity = 0.135\r\nRT = Mouse1\r\nY = F # car\r\nY = G\r\n";
         let edited = binds::edited(text, "Y", "E");
         assert_eq!(edited, "# keys\r\nSensitivity = 0.135\r\nRT = Mouse1\r\nY = E\r\n");
         assert!(binds::edited("A = Shift\n", "LB", "Tab").ends_with("LB = Tab\n"));
         let b = binds::Binds::of(&edited);
         assert_eq!((b.value("rt").as_str(), b.value("Y").as_str(), b.value("LB").as_str()), ("MOUSE1", "E", ""));
-        assert_eq!((binds::name(b'W'), binds::name(1), binds::name(0xA2)), ("W".to_owned(), "Mouse1".to_owned(), "0xA2".to_owned()));
+        assert_eq!(
+            (binds::name(b'W'), binds::name(1), binds::name(0x0E), binds::name(0x0F), binds::name(0xA2)),
+            ("W".to_owned(), "Mouse1".to_owned(), "WheelUp".to_owned(), "WheelDown".to_owned(), "0xA2".to_owned())
+        );
         let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), launched: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, failed_at: None, imports: Vec::new(), import_at: 0, picking: false, binds: Some(b), backbuffer: (0, 0), last_cursor: None, preset_pick: None, pill: PillBlend::default(), auto: AutoRun::default(), hits: Default::default() };
         menu.started = menu.values.clone();
-        let mut fixed = [BINDS_TITLE, BINDS_HINT, BINDS_HELP, BINDS_BACK, BINDS_OFF, BINDS_LOST, "COULD NOT SAVE BINDINGS.INI", "MOUSE SENSITIVITY: 0.150"].map(|line| menu_text(line).to_owned()).to_vec();
-        fixed.extend(binds::ROWS.iter().map(|(_, l)| format!("PRESS A KEY OR MOUSE BUTTON: {}", tr(l))));
-        let mut measure = Measure::new();
-        for at in 0..=binds::ROWS.len() {
-            menu.binds.as_mut().expect("shown").at = at;
-            let lines = menu.lines();
-            assert_eq!(lines.len(), 3 + ROWS + 1 + 3 + 2);
-            assert_eq!(&lines[lines.len() - 5..lines.len() - 2], ABOUT_BINDS.map(tr));
-            assert!(lines.iter().any(|l| l.starts_with('>')));
-            fixed.extend(lines);
-            // The list fits its box at every scale, whichever line is picked.
-            let view = menu.view();
-            assert_eq!(view.picked.map(|i| menu.visible_layout().1[i]), Some(at));
-            for pct in SCALES {
-                assert_fits(&view, &Layout::new(pct), &mut measure);
+        let cat = binds::catalog();
+        assert!(cat.len() >= 2, "expected en and ru in binds_lang.toml");
+        let mut fixed = vec![tr(BINDS_OFF).to_owned()];
+        for lang in 0..cat.len() {
+            for k in ["title", "hint", "help", "reset", "back", "lost", "save_err", "reset_ok"] {
+                fixed.push(cat.tr(lang, k).to_owned());
+            }
+            fixed.push(format!("{}: 0.150", cat.tr(lang, "sens_mouse")));
+            fixed.push(format!("{}: 0.65", cat.tr(lang, "sens_aim")));
+            for s in &binds::ROWS {
+                fixed.push(format!("{}: {}", cat.tr(lang, "press_key"), cat.tr(lang, s.row_key)));
+                fixed.push(format!("{}: {}", cat.tr(lang, "add_2nd_key"), cat.tr(lang, s.row_key)));
             }
         }
-        for line in fixed.iter().map(String::as_str).chain(ABOUT_BINDS.map(tr)) {
-            assert!(line.len() <= COLUMNS as usize, "{line}");
-            assert!(drawable(line), "{line}");
+        let mut measure = Measure::new();
+        for lang in 0..cat.len() {
+            for &tab in &binds::Tab::ALL {
+                let total = {
+                    let b = menu.binds.as_mut().expect("shown");
+                    b.lang = lang;
+                    b.tab = tab;
+                    b.total_rows()
+                };
+                for at in 0..total {
+                    menu.binds.as_mut().expect("shown").at = at;
+                    let lines = menu.lines();
+                    assert_eq!(lines.len(), 3 + ROWS + 1 + 3 + 2);
+                    assert!(lines.iter().any(|l| l.starts_with('>')));
+                    fixed.extend(lines);
+                    let view = menu.view();
+                    assert_eq!(view.picked.map(|i| menu.visible_layout().1[i]), Some(at));
+                    for pct in SCALES {
+                        assert_fits(&view, &Layout::new(pct), &mut measure);
+                    }
+                }
+            }
+        }
+        for line in fixed {
+            assert!(line.chars().count() <= COLUMNS as usize, "{line}");
+            assert!(drawable(&line), "{line}");
         }
     }
 
@@ -5778,7 +5780,11 @@ mod tests {
 
     /// Whether Windows' text drawing has every character of `line` in the menu's faces.
     fn drawable(line: &str) -> bool {
-        line.chars().all(|c| c == ' ' || c.is_ascii_graphic())
+        line.chars().all(|c| {
+            c == ' '
+                || c.is_ascii_graphic()
+                || matches!(c, '\u{00C0}'..='\u{00FF}' | '\u{0100}'..='\u{017F}' | '\u{0400}'..='\u{04FF}')
+        })
     }
 
     /// Text widths, each measured once.

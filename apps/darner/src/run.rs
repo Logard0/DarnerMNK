@@ -976,7 +976,7 @@ fn keyboard_selected() -> bool {
 }
 
 fn keyboard_selected_by(controls: Option<&str>, mnk: Option<&str>) -> bool {
-    controls.is_some_and(|c| c.eq_ignore_ascii_case("keyboard")) || mnk == Some("1")
+    crate::mnk_layout::keyboard_selected_by(controls, mnk)
 }
 
 /// `DARNER_PROMPTS=xbox`: the title's own Xbox pictures whatever CONTROLS and
@@ -1036,13 +1036,14 @@ fn playstation_selected_by(controls: Option<&str>, prompts: Option<&str>) -> Pad
 mod prompt_choice_tests {
     use super::{PadPrompts, keyboard_selected_by, playstation_selected_by};
 
-    /// Keys only when keyboard is selected; a pad setting or nothing set gives the Xbox pictures.
+    /// Keys when keyboard or M&K (on by default) is active; a pad setting or DARNER_MNK=0 gives Xbox pictures.
     #[test]
     fn keys_only_when_keyboard_is_selected() {
         assert!(keyboard_selected_by(Some("keyboard"), None));
         assert!(keyboard_selected_by(None, Some("1")));
-        assert!(keyboard_selected_by(Some("gamepad"), Some("1")));
-        assert!(!keyboard_selected_by(None, None));
+        assert!(keyboard_selected_by(None, None));
+        assert!(!keyboard_selected_by(None, Some("0")));
+        assert!(!keyboard_selected_by(Some("gamepad"), Some("1")));
         assert!(!keyboard_selected_by(Some("gamepad"), None));
         assert!(!keyboard_selected_by(Some("dualsense"), Some("0")));
     }
@@ -1099,8 +1100,8 @@ fn redraw_prompts(
         return;
     };
     if style == Style::KeyCaps {
-        if !darner_hle::modules::gameinput::uses_stock_key_prompts() {
-            println!("prompts        gamepad pictures: controller mode or legacy keyboard profile");
+        if !darner_hle::modules::gameinput::key_prompts() {
+            println!("prompts        gamepad pictures: controller mode");
             return;
         }
         // The keys `bindings.ini` binds, where it is in use: the prompts drew the stand-in

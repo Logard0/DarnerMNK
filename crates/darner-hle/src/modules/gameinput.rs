@@ -125,6 +125,8 @@ const RIGHT_STICK: u32 = 0x2000;
 #[cfg(windows)]
 #[path = "mnk.rs"]
 pub(super) mod mnk;
+#[path = "mnk_pc.rs"]
+pub(super) mod mnk_pc; // [DarnerMNK]
 
 /// Devices: host pad slots, the keyboard's stand-in pad, the keyboard, and the mouse.
 const PADS: usize = 4;
@@ -470,38 +472,34 @@ fn scale_key_sticks(mut pad: PadState, factor: f32, in_menu: bool, scale_right: 
     pad
 }
 
-fn scale_key_sticks_live(pad: PadState, scale_right: bool) -> PadState {
+// [DarnerMNK]
+fn scale_key_sticks_with_menu(pad: PadState, in_menu: bool, scale_right: bool) -> PadState {
     let factor = darner_gpu::key_stick_menu();
     if factor >= 1.0 {
         return pad;
     }
-    scale_key_sticks(pad, factor, crate::mousehook::is_menu_or_paused(), scale_right)
+    scale_key_sticks(pad, factor, in_menu, scale_right)
 }
 
+fn scale_key_sticks_live(pad: PadState, scale_right: bool) -> PadState {
+    scale_key_sticks_with_menu(pad, crate::mousehook::is_menu_or_paused(), scale_right)
+}
 
-/// Whether a held key `held` is the key a binding names (`bound`): the same key, or the
-/// left or right one of a binding to plain Shift, Ctrl or Alt. The keyboard is read by its
-/// left and right keys only, so `A = Shift` in `bindings.ini` matched nothing, and the
-/// table's own button for Left Ctrl (the right stick's click, look behind) fired with it
-/// (codeberg #57).
+#[cfg(test)]
 fn same_key(bound: u8, held: u8) -> bool {
     bound == held || matches!((bound, held), (0x10, 0xA0 | 0xA1) | (0x11, 0xA2 | 0xA3) | (0x12, 0xA4 | 0xA5))
 }
 
 /// Whether `bindings.ini` replaces the stand-in pad's own keys instead of adding to them
 /// (`DARNER_BINDINGS_ONLY=1`; off by default: players used to the table's extra keys keep them).
+#[cfg(windows)]
 fn bindings_only() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("DARNER_BINDINGS_ONLY").is_some_and(|v| v == "1"))
 }
 
-/// The stand-in pad from `bindings.ini` alone: `bound` its buttons, `axes` its trigger and
-/// stick keys in `mnk::AXES`' order (LT, RT, MoveLeft, MoveRight, MoveDown, MoveUp, LookLeft,
-/// LookRight, LookDown, LookUp; the mouse's look is merged in after). Driving,
-/// MoveUp and MoveDown also press the right and left triggers, as the table's W and S do.
+#[cfg(test)]
 fn bound_only_pad(keys: &[KeyState], bound: &[(u8, u32)], axes: &[Vec<u8>; 10], driving: bool) -> PadState {
-    // A bound letter counts by its place, as the table's do ([`pad_key`]); other keys by
-    // their virtual key.
     let held = |vk: u8| keys.iter().any(|k| pad_key(k) == vk || same_key(vk, k.virtual_key));
     let axis = |i: usize| -> f32 { if axes[i].iter().any(|&vk| held(vk)) { 1.0 } else { 0.0 } };
     let buttons = bound.iter().fold(0, |all, &(vk, bit)| if held(vk) { all | bit } else { all });
@@ -512,23 +510,10 @@ fn bound_only_pad(keys: &[KeyState], bound: &[(u8, u32)], axes: &[Vec<u8>; 10], 
 }
 
 fn fallback_for_seat(keys: &[KeyState], seat: VehicleSeat) -> PadState {
-    // The legacy sampler recenters the cursor; raw-input aiming owns it in native mode.
-    #[cfg(windows)]
-    if !native_mouse_enabled() && let Some(state) = mnk::sample() {
-        return scale_key_sticks_live(state, false);
-    }
-    #[cfg(windows)]
-    let bound = mnk::bound_buttons();
-    #[cfg(not(windows))]
-    let bound: Option<Vec<(u8, u32)>> = None;
-    stand_in_pad(keys, seat, bound.as_deref())
+    mnk_pc::fallback_for_seat(keys, seat)
 }
 
-/// The keys' stand-in pad. With mouse and keyboard on, `bindings.ini`'s buttons (`bound`)
-/// count, and a key it binds to a button drives only that, not also what the table has
-/// on it: a button (F was the left stick's click in the table and the Y button, get in a
-/// vehicle, in the file), a trigger or a stick (C is the right trigger in the table:
-/// bound to the B button, it pressed both).
+#[cfg(test)]
 fn stand_in_pad(keys: &[KeyState], seat: VehicleSeat, bound: Option<&[(u8, u32)]>) -> PadState {
     let on_key = |vk: u8| -> f32 {
         if keys.iter().any(|k| pad_key(k) == vk) {
@@ -543,13 +528,6 @@ fn stand_in_pad(keys: &[KeyState], seat: VehicleSeat, bound: Option<&[(u8, u32)]
         if rebound(vk) { 0.0 } else { on_key(vk) }
     };
     let driving = seat == VehicleSeat::Driver;
-    // `DARNER_BINDINGS_ONLY=1`: the file's keys replace the table's, buttons, triggers and the
-    // left stick alike, and the table's look keys (I/J/K/L) are off (the mouse looks); a key the
-    // file does not list does nothing (codeberg #312: View = M still fired on Tab).
-    #[cfg(windows)]
-    if bindings_only() && let (Some(bound), Some(axes)) = (bound, mnk::bound_axes()) {
-        return scale_key_sticks_live(bound_only_pad(keys, bound, &axes, driving), true);
-    }
     let buttons = FALLBACK_BUTTONS
         .iter()
         .filter(|&&(vk, _)| {
@@ -557,8 +535,6 @@ fn stand_in_pad(keys: &[KeyState], seat: VehicleSeat, bound: Option<&[(u8, u32)]
         })
         .fold(0, |all, (_, bit)| all | bit);
     let buttons = bound.into_iter().flatten().fold(buttons, |all, &(vk, bit)| {
-        // A bound letter counts by its place, as the table's do ([`pad_key`]); other keys
-        // by their virtual key.
         if keys.iter().any(|k| pad_key(k) == vk || same_key(vk, k.virtual_key)) { all | bit } else { all }
     });
     let (left_trigger, right_trigger, left_y) = if driving {
@@ -587,6 +563,7 @@ fn stand_in_pad(keys: &[KeyState], seat: VehicleSeat, bound: Option<&[(u8, u32)]
         true,
     )
 }
+// [/DarnerMNK]
 
 /// Mouse look for a title that reads only the gamepad: the captured mouse's
 /// motion becomes the stand-in pad's right stick, its left and right buttons
@@ -1275,10 +1252,11 @@ fn stock_key_prompts_for(mode: Controls, mnk: bool, native_mouse: bool, bindings
     !pads_only_for(mode, mnk) && (native_mouse || !bindings_set)
 }
 
-/// MOUSE AND KEYBOARD in F1 (`DARNER_MNK=1`).
+/// MOUSE AND KEYBOARD in F1 (`DARNER_MNK`, on by default unless `DARNER_MNK=0`).
+// [DarnerMNK]
 #[cfg(windows)]
 fn mnk_on() -> bool {
-    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var_os("DARNER_MNK").is_some_and(|v| v == "1"));
+    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var_os("DARNER_MNK").is_none_or(|v| v != "0"));
     *ON
 }
 #[cfg(not(windows))]
@@ -2053,10 +2031,11 @@ const UI_PHASE_MIN_US: u64 = 12_000;
 const UI_PHASE_FALLBACK_US: u64 = 80_000;
 const HALF_F32_BITS: u32 = 0x3f00_0000;
 
-/// The native mouse path: only with MOUSE AND KEYBOARD on in F1 (`DARNER_MNK=1`), as the
+/// The native mouse path: only with MOUSE AND KEYBOARD on in F1 (`DARNER_MNK != 0`), as the
 /// rest of the keyboard and mouse input; `DARNER_NATIVE_MOUSE=0` turns it off even then.
+// [DarnerMNK]
 static NATIVE_MOUSE_ON: LazyLock<bool> = LazyLock::new(|| {
-    std::env::var_os("DARNER_MNK").is_some_and(|v| v == "1")
+    std::env::var_os("DARNER_MNK").is_none_or(|v| v != "0")
         && std::env::var_os("DARNER_NATIVE_MOUSE").is_none_or(|v| v != "0")
 });
 static MENU_MOUSE_ON: LazyLock<bool> =
@@ -2775,7 +2754,13 @@ pub fn mouse_captured() -> bool {
 }
 
 pub fn mouse_sensitivity() -> f32 {
-    f32::from_bits(MOUSE_SENS_BITS.load(Ordering::Relaxed))
+    // [DarnerMNK]
+    let base = f32::from_bits(MOUSE_SENS_BITS.load(Ordering::Relaxed));
+    #[cfg(windows)]
+    let scale = mnk_pc::native_mouse_sensitivity_scale();
+    #[cfg(not(windows))]
+    let scale = 1.0;
+    (base * scale).clamp(MIN_MOUSE_SENS, MAX_MOUSE_SENS)
 }
 
 pub fn wheel_sensitivity() -> f32 {
@@ -2921,7 +2906,8 @@ fn clear_map_inputs() {
 }
 
 pub fn adjust_mouse_sensitivity(factor: f32) -> f32 {
-    let current = mouse_sensitivity();
+    // [DarnerMNK]
+    let current = f32::from_bits(MOUSE_SENS_BITS.load(Ordering::Relaxed));
     let next = (current * factor).clamp(MIN_MOUSE_SENS, MAX_MOUSE_SENS);
     MOUSE_SENS_BITS.store(next.to_bits(), Ordering::Relaxed);
     tracing::info!(sensitivity = format_args!("{next:.5}"), "native mouse sensitivity updated");
@@ -3985,6 +3971,7 @@ mod host {
 
             match mode {
                 super::InputMode::F1Menu | super::InputMode::Idle => {
+                    super::mnk_pc::reset_driver_rmb_aim(); // [DarnerMNK]
                     super::clear_map_inputs();
                     PadOverlay {
                         seat,
@@ -3992,6 +3979,7 @@ mod host {
                     }
                 }
                 super::InputMode::Map => {
+                    super::mnk_pc::reset_driver_rmb_aim(); // [DarnerMNK]
                     let mut pad = ui_pad;
                     if !crate::mousehook::map_drag_hook_active() {
                         let (dx, dy) = super::take_map_drag_delta();
@@ -4011,6 +3999,7 @@ mod host {
                     }
                 }
                 super::InputMode::Menu => {
+                    super::mnk_pc::reset_driver_rmb_aim(); // [DarnerMNK]
                     super::clear_map_inputs();
                     PadOverlay {
                         pad: ui_pad,
@@ -4032,11 +4021,36 @@ mod host {
                     let lmb = phys_lmb && !super::SWALLOW_LMB.load(Ordering::Relaxed);
                     let rmb = phys_rmb && !super::SWALLOW_RMB.load(Ordering::Relaxed);
                     let mmb = phys_mmb && !super::SWALLOW_MMB.load(Ordering::Relaxed);
+                    // [DarnerMNK] Preserve upstream DARNER_WHEEL_HOLD=1 when enabled; otherwise use driver RMB pulses & hip melee.
+                    let wheel_hold = super::wheel_hold();
+                    let driver_rmb_lb = if !wheel_hold {
+                        super::mnk_pc::step_driver_rmb_aim(
+                            seat,
+                            wheel_active,
+                            rmb,
+                            super::now(),
+                        )
+                    } else {
+                        super::mnk_pc::reset_driver_rmb_aim();
+                        false
+                    };
+                    let effective_rmb = if seat == crate::mousehook::VehicleSeat::Driver && !wheel_hold {
+                        driver_rmb_lb
+                    } else {
+                        rmb
+                    };
                     let (mut buttons, left_trigger, right_trigger) =
-                        super::overlay_mouse_mapping(seat, wheel_active, lmb, rmb, mmb);
+                        super::mnk_pc::overlay_mouse_mapping_with_melee(
+                            seat,
+                            wheel_active,
+                            lmb,
+                            effective_rmb,
+                            mmb,
+                            darner_gpu::lmb_melee_hip(),
+                        );
                     // `DARNER_WHEEL_HOLD=1` (off by default): right mouse held across the
                     // radial wheel opening in the driver seat keeps the left shoulder pressed.
-                    if super::wheel_hold() && seat == crate::mousehook::VehicleSeat::Driver {
+                    if wheel_hold && seat == crate::mousehook::VehicleSeat::Driver {
                         let mut latch = super::WHEEL_HOLD_LATCH.load(Ordering::Relaxed);
                         if super::wheel_hold_step(&mut latch, rmb, wheel_active) {
                             buttons |= super::LEFT_SHOULDER;
@@ -4180,24 +4194,15 @@ mod host {
             {
                 return Vec::new();
             }
-            let mut down = scripted();
-            let scripted_keys = down.len();
-            if focused() {
-                // Left/right modifier keys only, as devices report them; no
-                // mouse buttons (below 0x08).
-                let held: Vec<u8> = (0x08..=0xFE_u8)
-                    .filter(|vk| !(0x10..=0x12).contains(vk) && !down.contains(vk))
-                    // SAFETY: plain queries.
-                    .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0)
-                    .collect();
-                down.extend(held);
-            }
-            down.into_iter()
-                .enumerate()
-                .map(|(i, vk)| KeyState {
+            // [DarnerMNK] Single-allocation key polling loop
+            let scripted_down = scripted();
+            let scripted_keys = scripted_down.len();
+            let mut out = Vec::with_capacity(scripted_keys + 8);
+            for vk in scripted_down {
+                out.push(KeyState {
                     // A scripted letter is the stand-in pad's key of that
                     // name, where a US layout has it (`pad_key`).
-                    scan_code: (i < scripted_keys).then_some(vk).and_then(super::letter_position).unwrap_or_else(|| {
+                    scan_code: super::letter_position(vk).unwrap_or_else(|| {
                         // SAFETY: plain query.
                         unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX) }
                     }),
@@ -4205,8 +4210,29 @@ mod host {
                     // shortcut: no characters (code point 0);
                     // the title reads scan codes and virtual keys only.
                     ..Default::default()
-                })
-                .collect()
+                });
+            }
+            if focused() {
+                // Left/right modifier keys only, as devices report them; no
+                // mouse buttons (below 0x08).
+                for vk in 0x08..=0xFE_u8 {
+                    if (0x10..=0x12).contains(&vk)
+                        || out[..scripted_keys].iter().any(|k| k.virtual_key == vk)
+                    {
+                        continue;
+                    }
+                    // SAFETY: plain async key state query.
+                    if unsafe { GetAsyncKeyState(i32::from(vk)) } < 0 {
+                        out.push(KeyState {
+                            // SAFETY: plain scan-code query.
+                            scan_code: unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX) },
+                            virtual_key: vk,
+                            ..Default::default()
+                        });
+                    }
+                }
+            }
+            out
         }
 
         fn rumble(&mut self, slot: usize, low: u16, high: u16) {

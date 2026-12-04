@@ -143,6 +143,9 @@ pub fn set_key_stick_menu(value: &str) {
 /// Counts the times F1's KEY BINDINGS wrote the mouse and keyboard bindings file: the input
 /// module reads the file again when it changes.
 pub static MNK_BINDINGS_CHANGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+// [DarnerMNK]
+mod mnk_flags;
+pub use mnk_flags::*;
 /// Accumulated `WM_MOUSEWHEEL` delta (`WHEEL_DELTA = 120` per notch) while [`SETTINGS_MENU_OPEN`]
 /// is true (pushed by the window procedure, drained by `host/menu.rs`).
 pub static SETTINGS_MENU_WHEEL: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);

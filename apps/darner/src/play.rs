@@ -525,21 +525,9 @@ fn stale_switch(name: &str) -> bool {
 const FG_TYPES: [&str; 4] = ["auto", "dlss", "fsr", "fsr4"];
 /// Not a switch: what `settings` turned off for want of DLSS, for `prepare` to say and take out.
 const NO_DLSS_NOTE: &str = "DARNER_MENU_NO_DLSS_NOTE";
-/// The default mouse and keyboard bindings, written beside the settings on first use.
-const MNK_BINDINGS: &str = include_str!("../../../bindings.ini");
-
-/// Writes the default bindings to `file` if nothing is there, and never over a file that is:
-/// the file is made and opened in one step that fails when it exists (`create_new`), and
-/// that is taken as done. It was "not a file? then write", two steps: a `bindings.ini` the
-/// first could not see (a file the system would not answer for just then, or one made in
-/// between by a second start or by the player) was emptied and written over by the second,
-/// and the keys the player had set were gone.
-fn default_bindings(file: &Path) -> std::io::Result<()> {
-    match std::fs::OpenOptions::new().write(true).create_new(true).open(file) {
-        Ok(mut new) => new.write_all(MNK_BINDINGS.as_bytes()),
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
-        Err(e) => Err(e),
-    }
+/// Default bindings handled by `mnk_layout` (upgrading legacy unmarked files once).
+fn default_bindings(file: &Path) -> std::io::Result<bool> {
+    crate::mnk_layout::default_bindings(file)
 }
 
 const RESOLUTIONS: [&str; 3] = ["1440", "1080to1440", "4k"];
@@ -1085,7 +1073,7 @@ fn players_own(key: &str) -> bool {
         "DARNER_KEY_STICK_MENU",
         "DARNER_SHOW_CONSOLE",
     ];
-    PREFIXES.iter().any(|p| key.starts_with(p)) || NAMES.contains(&key)
+    PREFIXES.iter().any(|p| key.starts_with(p)) || NAMES.contains(&key) || crate::mnk_layout::is_mnk_player_setting(key)
 }
 
 /// What a settings file of `text` becomes for this build, and the lines taken
@@ -2463,11 +2451,17 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
         println!("{line}");
     }
     // Mouse and keyboard (F1, MOUSE AND KEYBOARD; ItsMK1/VIctory-MnK-patches, GPL-3.0): the
-    // bindings in `bindings.ini` here, written with the defaults the first time; a
+    // bindings in `bindings.ini` here, written/migrated by `mnk_layout`; a
     // DARNER_MNK_BINDINGS already set (--set) names another file.
-    if s.get("DARNER_MNK").is_some_and(|v| v == "1") && !s.contains_key("DARNER_MNK_BINDINGS") {
+    if s.get("DARNER_MNK").is_none_or(|v| v != "0") && !s.contains_key("DARNER_MNK_BINDINGS") {
         let file = home.join("bindings.ini");
-        let _ = default_bindings(&file);
+        if matches!(default_bindings(&file), Ok(true)) {
+            println!(
+                "mouse/keyboard layout updated: {} (previous saved to {})",
+                file.display(),
+                file.with_extension("ini.bak").display()
+            );
+        }
         if file.is_file() {
             println!("mouse/keyboard on: keys and sensitivity in {}", file.display());
             s.insert("DARNER_MNK_BINDINGS".to_owned(), file.to_string_lossy().into_owned());
@@ -3033,21 +3027,26 @@ mod tests {
         assert!(warmup_mark(dir.path(), &program).is_none());
     }
 
-    /// The default bindings are written where there is no file, and a file that is there is
-    /// kept as it is, whatever it holds: also an empty one, and a folder of that name.
+    /// Default bindings are written when missing, upgraded once (with a `.bak`
+    /// backup) when lacking `MNK_BINDINGS_MARKER`, and preserved once marked.
     #[test]
     fn the_default_bindings_are_never_written_over_a_file_that_is_there() {
         let home = std::env::temp_dir().join(format!("darner-default-bindings-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
         std::fs::create_dir_all(&home).unwrap();
         let file = home.join("bindings.ini");
-        default_bindings(&file).unwrap();
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), MNK_BINDINGS);
-        for own in ["Y = E\nSensitivity = 0.3\n", ""] {
-            std::fs::write(&file, own).unwrap();
-            default_bindings(&file).expect("a file already there is not an error");
-            assert_eq!(std::fs::read_to_string(&file).unwrap(), own);
-        }
+        let bak = home.join("bindings.ini.bak");
+        assert!(!default_bindings(&file).unwrap());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), crate::mnk_layout::MNK_BINDINGS);
+        let marked = format!("{}\nY = E\nSensitivity = 0.3\n", crate::mnk_layout::MNK_BINDINGS_MARKER);
+        std::fs::write(&file, &marked).unwrap();
+        assert!(!default_bindings(&file).expect("marked file is kept"));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), marked);
+        let legacy = "Y = E\nSensitivity = 0.3\n";
+        std::fs::write(&file, legacy).unwrap();
+        assert!(default_bindings(&file).expect("legacy file is upgraded"));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), crate::mnk_layout::MNK_BINDINGS);
+        assert_eq!(std::fs::read_to_string(&bak).unwrap(), legacy);
         // no folder to write in: an error, and nothing made
         let nowhere = home.join("gone").join("bindings.ini");
         assert!(default_bindings(&nowhere).is_err());

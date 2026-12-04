@@ -5,6 +5,7 @@
 
 mod census;
 mod inspect;
+mod mnk_layout; // [DarnerMNK]
 #[cfg(windows)]
 mod nvprofile;
 #[cfg(windows)]
